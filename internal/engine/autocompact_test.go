@@ -138,14 +138,18 @@ func TestAutoCompact_NoMergeBelowThreshold(t *testing.T) {
 }
 
 // TestAutoCompact_MergesAboveThreshold: one tick over both thresholds runs
-// one complete merge (DD 2.5.1-2.5.6); the next tick sees no garbage and
-// does nothing.
+// steps (DD 2.5, "Умова запуску"): here one, whose window is every sealed
+// file, since that reclaims the most (DD 2.5.8). A step does not roll, so
+// the active segment stays and the output's ID is above it. The next tick
+// sees no garbage and does nothing.
 func TestAutoCompact_MergesAboveThreshold(t *testing.T) {
 	e, fsys, h, ticker, _, opts := autoCompactSetup(t, ratioAboveFixture, 1)
-	m := activeID(t, e) + 1
+	active := activeID(t, e)
 	ticker.tick()
 	assert.Equal(t, uint64(1), e.Stats().Compactions)
-	requireCompactedLayout(t, fsys, m, m+1)
+	out := compact(firstSegmentID, active-1, active+1)
+	require.Equal(t, []string{out.String(), storage.SegmentName(active)}, dataFiles(t, fsys, testDir))
+	require.Equal(t, []string{out.WithKind(storage.KindHint).String()}, hintFiles(t, fsys, testDir))
 	assert.Zero(t, e.Stats().GarbageRatio)
 	h.check(t, e)
 
@@ -253,12 +257,12 @@ func TestAutoCompact_FailedMergeIsRetried(t *testing.T) {
 	h.check(t, e)
 }
 
-// TestAutoCompact_FailedSyncMakesReadOnly (DD 2.5.7, DD 2.7.3): a merge
+// TestAutoCompact_FailedSyncMakesReadOnly (DD 2.5.7, DD 2.7.3): a step
 // whose output fsync fails leaves the engine read-only; later checks do not
 // touch the disk.
 func TestAutoCompact_FailedSyncMakesReadOnly(t *testing.T) {
 	e, fsys, h, ticker, logs, _ := autoCompactSetup(t, ratioAboveFixture, 1)
-	fsys.FailNth(simfs.OpSync, 2, nil) // sync 1 is the roll's
+	fsys.FailNth(simfs.OpSync, 1, nil) // a step does not roll: sync 1 is the output's
 	ticker.tick()
 	assert.False(t, fsys.Disarm(simfs.OpSync), "the fault fired")
 	assert.True(t, logs.has(msgAutoCompactFailed))
@@ -316,6 +320,7 @@ func TestOpen_RejectsBadAutoCompactOptions(t *testing.T) {
 		"ratio above 1":      {CompactRatio: 1.5},
 		"NaN ratio":          {CompactRatio: math.NaN()},
 		"negative min bytes": {CompactMinBytes: -1},
+		"negative max bytes": {CompactMaxBytes: -1},
 		"negative interval":  {CompactInterval: -time.Second},
 	}
 	for name, opts := range cases {
@@ -335,6 +340,7 @@ func TestAutoCompact_Defaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.InDelta(t, DefaultCompactRatio, opts.CompactRatio, 0)
 	assert.Equal(t, DefaultCompactMinBytes, opts.CompactMinBytes)
+	assert.Equal(t, int64(256<<20), opts.CompactMaxBytes, "step window budget: 256 MiB (DD 2.8)")
 	assert.Zero(t, opts.CompactInterval, "the trigger is opt-in")
 	assert.Equal(t, 10*time.Second, DefaultCompactInterval)
 }

@@ -197,18 +197,18 @@ func (e *Engine) syncBatchLocked(written []*request) error {
 }
 
 // maybeRollLocked rolls if n more bytes would pass MaxSegmentSize. Empty
-// segments never roll, so an oversized record lands alone. e.mu must be held.
+// segments never roll, so an oversized record lands alone. The next ID
+// comes from the engine's counter, which a step may have advanced past the
+// active segment (ARCHITECTURE §6). e.mu must be held.
 func (e *Engine) maybeRollLocked(n int64) error {
-	id, size, ok := e.store.Active()
+	_, size, ok := e.store.Active()
 	if !ok {
 		return storage.ErrNoActiveSegment
 	}
 	if size == 0 || size+n <= e.opts.MaxSegmentSize {
 		return nil
 	}
-	// At math.MaxUint32 the next ID wraps to 0; Roll checks the active ID
-	// first and returns ErrIDsExhausted (DD 2.1, Storage item 7).
-	return e.store.Roll(id + 1)
+	return e.rollLocked()
 }
 
 // writableLocked returns why writes are refused, or nil: ErrClosed first,

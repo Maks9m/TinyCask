@@ -1,0 +1,53 @@
+# 2026/12/05 22:24:00.713653 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw segment size: 64
+# 2026/12/05 22:24:00.713667 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw runs: 1
+# 2026/12/05 22:24:00.713740 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw ops: 1
+# 2026/12/05 22:24:00.713752 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw key: 0
+# 2026/12/05 22:24:00.713766 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw value: []byte{}
+# 2026/12/05 22:24:00.713790 [TestProperty_HintKeyDirEqualsFullScan] [rapid] draw merge: 0
+# 2026/12/05 22:24:00.714678 [TestProperty_HintKeyDirEqualsFullScan] 
+# 	Error Trace:	/Users/maksymkramarenko/MyCode/KPI_Labs/Go/TinyCask/internal/engine/hint_property_test.go:97
+# 	            				/Users/maksymkramarenko/MyCode/KPI_Labs/Go/TinyCask/internal/engine/hint_property_test.go:66
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:458
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:467
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:292
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:207
+# 	            				/Users/maksymkramarenko/MyCode/KPI_Labs/Go/TinyCask/internal/engine/hint_property_test.go:40
+# 	Error:      	Not equal: 
+# 	            	expected: map[uint32]engine.fileCounters{0x1:engine.fileCounters{Size:23, Live:23, Tomb:0}, 0x2:engine.fileCounters{Size:0, Live:0, Tomb:0}}
+# 	            	actual  : map[uint32]engine.fileCounters{0x1:engine.fileCounters{Size:23, Live:23, Tomb:0}}
+# 	            	
+# 	            	Diff:
+# 	            	--- Expected
+# 	            	+++ Actual
+# 	            	@@ -1,2 +1,2 @@
+# 	            	-(map[uint32]engine.fileCounters) (len=2) {
+# 	            	+(map[uint32]engine.fileCounters) (len=1) {
+# 	            	  (uint32) 1: (engine.fileCounters) {
+# 	            	@@ -5,7 +5,2 @@
+# 	            	   Tomb: (int64) 0
+# 	            	- },
+# 	            	- (uint32) 2: (engine.fileCounters) {
+# 	            	-  Size: (int64) 0,
+# 	            	-  Live: (int64) 0,
+# 	            	-  Tomb: (int64) 0
+# 	            	  }
+# 	Test:       	TestProperty_HintKeyDirEqualsFullScan
+# 	Messages:   	file counters from hints vs full scan (DD 2.5)
+# 
+v0.4.8#13193464277862675610
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

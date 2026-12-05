@@ -28,11 +28,13 @@ func propKeyDir(e *Engine) (map[string]index.Entry, int64) {
 }
 
 // TestProperty_HintKeyDirEqualsFullScan is DD 3.4 property 7: on random
-// histories of PUT, DELETE and compactions over several runs, the KeyDir
-// Open builds from hint files equals the one a full scan builds (option
-// ignoreHints), and Get agrees with the model. Some runs flip a random byte
-// of the hint first, which must reject it and still give the same KeyDir.
-// The crash at every step of hint writing is TestCrash_InterruptedCompaction.
+// histories of PUT, DELETE, full merges and merges of random windows over
+// several runs (so several outputs, some holding tombstones), the KeyDir
+// and file counters Open builds from hint files equal the ones a full scan
+// builds (option ignoreHints), and Get agrees with the model. Some runs
+// flip a random byte of a hint first, which must reject it and still give
+// the same KeyDir. The crash at every step of hint writing is
+// TestCrash_InterruptedCompaction.
 func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
@@ -45,13 +47,21 @@ func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(rt, err)
 			ops = append(ops, drawHistory(rt, e)...)
-			if rapid.Bool().Draw(rt, "compact") {
+			switch rapid.IntRange(0, 2).Draw(rt, "merge") {
+			case 1:
 				require.NoError(rt, e.Compact(context.Background()), "run %d", run)
+			case 2:
+				forceRoll(tb, e)
+				if ids := drawWindowIDs(rt, e); ids != nil {
+					_, err = mergeWindow(e, ids...)
+					require.NoError(rt, err, "run %d: window %v", run, ids)
+				}
 			}
 			require.NoError(rt, e.Close())
 			if hints := hintFiles(tb, fsys, testDir); len(hints) > 0 && rapid.Bool().Draw(rt, "damage hint") {
-				size := int64(len(readFile(tb, fsys, filepath.Join(testDir, hints[0]))))
-				flipByte(tb, fsys, testDir, hints[0], drawIndex(rt, size, "hint byte"))
+				hint := hints[rapid.IntRange(0, len(hints)-1).Draw(rt, "damaged hint")]
+				size := int64(len(readFile(tb, fsys, filepath.Join(testDir, hint))))
+				flipByte(tb, fsys, testDir, hint, drawIndex(rt, size, "hint byte"))
 			}
 			checkHintAgainstScan(rt, tb, fsys, opts, replay(ops))
 		}
@@ -63,6 +73,7 @@ func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 func checkHintAgainstScan(rt *rapid.T, tb testing.TB, fsys *simfs.SimFS, opts Options, model map[string][]byte) {
 	e := reopenOnce(tb, fsys, opts)
 	fromHints, liveFromHints := propKeyDir(e)
+	countersFromHints := e.files.snapshot()
 	for i := range propKeys {
 		key := fmt.Sprintf("k%d", i)
 		got, err := e.Get([]byte(key))
@@ -79,9 +90,26 @@ func checkHintAgainstScan(rt *rapid.T, tb testing.TB, fsys *simfs.SimFS, opts Op
 	scanOpts.ignoreHints = true
 	e = reopenOnce(tb, fsys, scanOpts)
 	fromScan, liveFromScan := propKeyDir(e)
+	countersFromScan := e.files.snapshot()
 	require.NoError(rt, e.Close())
 	require.Equal(rt, fromScan, fromHints, "KeyDir from hints vs full scan")
 	require.Equal(rt, liveFromScan, liveFromHints, "liveBytes from hints vs full scan")
+	// The first reopen leaves its empty active segment behind for the second
+	// to replay: an all-zero counter is the same as none.
+	require.Equal(rt, nonZeroCounters(countersFromScan), nonZeroCounters(countersFromHints),
+		"file counters from hints vs full scan (DD 2.5)")
+}
+
+// nonZeroCounters drops all-zero counters, which counterSet.of would create
+// anyway.
+func nonZeroCounters(m map[uint32]fileCounters) map[uint32]fileCounters {
+	out := make(map[uint32]fileCounters, len(m))
+	for id, c := range m {
+		if c != (fileCounters{}) {
+			out[id] = c
+		}
+	}
+	return out
 }
 
 // reopenOnce is reopen without the cleanup, for loops that close the

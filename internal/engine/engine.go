@@ -70,6 +70,10 @@ type Engine struct {
 	// files holds every data file's counters (DD 2.5). Guarded by mu; Open
 	// fills it before the engine is shared (ARCHITECTURE §6).
 	files counterSet
+	// nextID is the next free file ID for a roll or a compaction output
+	// (reserveIDLocked). uint64, so "none left" is representable. Guarded
+	// by mu; Open sets it.
+	nextID uint64
 	// stopCompaction cancels the running merge; nil when none runs. Guarded
 	// by mu, so Close cancels it in the same critical section that sets
 	// closed (ARCHITECTURE §5.7 step 1).

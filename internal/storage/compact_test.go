@@ -106,12 +106,58 @@ func TestStore_CompactOutputCommitOrder(t *testing.T) {
 
 func TestStore_CompactOutputRefusesBadIDs(t *testing.T) {
 	s, _, _ := newCompactStore(t)
-	for _, id := range []uint32{2, 4, 5} {
+	for _, id := range []uint32{2, 4} {
 		_, err := s.CreateCompactOutput(CompactFile(Interval{Lo: 1, Hi: 1}, id))
-		require.ErrorIs(t, err, ErrSegmentOrder, "id %d", id)
+		require.ErrorIs(t, err, ErrSegmentOrder, "id %d is taken", id)
 	}
 	_, err := s.CreateCompactOutput(FileName{Kind: KindSegment, ID: 3})
 	require.Error(t, err, "an output must be a compact_ name")
+}
+
+// TestStore_IntervalOutputAboveActive (DD 2.1, Storage item 8): a step does
+// not roll, so its output's ID may exceed the active segment's. The Store
+// accepts it, lists it by interval before the active segment, and the next
+// roll must still go above every ID in the set. A segment above the active
+// one stays refused.
+func TestStore_IntervalOutputAboveActive(t *testing.T) {
+	s, fsys, dir := newCompactStore(t)
+	name := CompactFile(Interval{Lo: 2, Hi: 2}, 5) // active segment is 4
+	out, err := s.CreateCompactOutput(name)
+	require.NoError(t, err)
+	_, err = out.Append(testFrame(t, "b", 5))
+	require.NoError(t, err)
+	require.NoError(t, out.Commit())
+	require.NoError(t, s.Register(name))
+	require.NoError(t, s.Drop([]uint32{2}))
+
+	assert.Equal(t, []FileName{{Kind: KindSegment, ID: 1}, name}, s.SealedFiles(),
+		"replay order is by interval: [1, 1] then [2, 2], whatever the IDs")
+	id, _, ok := s.Active()
+	require.True(t, ok)
+	assert.Equal(t, uint32(4), id, "registering an output does not change the active segment")
+
+	require.ErrorIs(t, s.Roll(5), ErrSegmentOrder, "5 is taken by the output")
+	require.NoError(t, s.Roll(6))
+	assert.Equal(t, []FileName{{Kind: KindSegment, ID: 1}, name, {Kind: KindSegment, ID: 4}}, s.SealedFiles())
+
+	// A segment above the active one would be newer than it: refused before
+	// any file is opened.
+	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 9}), ErrSegmentOrder)
+	assert.NotContains(t, listDir(t, fsys, dir), SegmentName(9))
+}
+
+// TestStore_ExhaustIDs (DD 2.1, Storage item 7): once the engine has no ID
+// left, the Store refuses writes and says why; reads still work.
+func TestStore_ExhaustIDs(t *testing.T) {
+	s, _, _ := newCompactStore(t)
+	err := s.ExhaustIDs()
+	require.ErrorIs(t, err, ErrIDsExhausted)
+	require.ErrorIs(t, err, ErrStoreDamaged)
+	assert.False(t, s.Writable())
+	_, _, err = s.Append(testFrame(t, "c", 1))
+	require.ErrorIs(t, err, ErrStoreDamaged)
+	_, err = s.ReadAt(1, 0, int64(len(testFrame(t, "a", 3))))
+	require.NoError(t, err)
 }
 
 // TestFault_CompactOutput (DD 2.5.7): a failed Sync or SyncDir damages the

@@ -60,7 +60,8 @@ func (f *fixture) del(key string) {
 	f.kd.Delete([]byte(key))
 }
 
-// job rolls the active segment A to A+2, reserving A+1, as the engine does.
+// job is a full merge: it rolls the active segment A to A+2, reserving
+// A+1, and takes every sealed file, which has clean predecessors.
 func (f *fixture) job() Job {
 	f.t.Helper()
 	active, _, ok := f.store.Active()
@@ -69,11 +70,12 @@ func (f *fixture) job() Job {
 	inputs := f.store.SealedFiles()
 	require.NotEmpty(f.t, inputs)
 	return Job{
-		Store:    f.store,
-		Index:    f.kd,
-		Output:   active + 1,
-		Interval: inputs[0].Interval().Union(inputs[len(inputs)-1].Interval()),
-		Inputs:   f.store.SealedIDs(),
+		Store:             f.store,
+		Index:             f.kd,
+		Output:            active + 1,
+		Interval:          inputs[0].Interval().Union(inputs[len(inputs)-1].Interval()),
+		Inputs:            f.store.SealedIDs(),
+		CleanPredecessors: true,
 	}
 }
 
@@ -137,15 +139,50 @@ func TestCompactor_SameOffsetOtherFileIsNotLive(t *testing.T) {
 	assert.Equal(t, "v2", f.value("k"))
 }
 
+// TestCompactor_IncrementalPutDuringStepBelowOutputWins (DD 2.5.5): a step
+// does not roll, so the active segment's ID can be below the output's M. A
+// Put made during the step lands there, and the exact-match swap must not
+// overwrite it with the copy; the condition "FileID < M" would. The keys
+// that did move report their record sizes per input file.
+func TestCompactor_IncrementalPutDuringStepBelowOutputWins(t *testing.T) {
+	f := newFixture(t)
+	f.put("k", "v1")
+	other := f.put("other", "x")
+	require.NoError(t, f.store.Roll(2)) // seg 1 sealed, seg 2 active
+	const m = 9                         // reserved above the active segment
+	job := Job{
+		Store:    f.store,
+		Index:    f.kd,
+		Output:   m,
+		Interval: storage.Interval{Lo: 1, Hi: 1},
+		Inputs:   []uint32{1},
+	}
+	var during index.Entry
+	job.AfterCopy = func() { during = f.put("k", "v2") }
+
+	res, err := Run(context.Background(), job)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), during.FileID, "the Put landed in the active segment, below M")
+	assert.Equal(t, 2, res.Copied)
+	assert.Equal(t, 1, res.Swapped, "only \"other\" moves")
+	got, _ := f.kd.Get([]byte("k"))
+	assert.Equal(t, during, got, "the Put during the step wins over the copy")
+	assert.Equal(t, "v2", f.value("k"))
+	moved, _ := f.kd.Get([]byte("other"))
+	assert.Equal(t, uint32(m), moved.FileID)
+	assert.Equal(t, map[uint32]int64{1: storage.RecordSize(len("other"), other.ValueSize)}, res.SwappedFrom)
+	assert.Equal(t, []uint32{m}, f.store.SealedIDs(), "the output replaced its window, above the active segment")
+}
+
 // batchWatcher records the size of every UpdateIfBatch call.
 type batchWatcher struct {
 	*index.KeyDir
 	sizes []int
 }
 
-func (w *batchWatcher) UpdateIfBatch(items []index.Swap, cond func(index.Entry) bool) (int, error) {
+func (w *batchWatcher) UpdateIfBatch(items []index.Swap, onSwap func(index.Swap)) (int, error) {
 	w.sizes = append(w.sizes, len(items))
-	return w.KeyDir.UpdateIfBatch(items, cond)
+	return w.KeyDir.UpdateIfBatch(items, onSwap)
 }
 
 // TestCompactor_SwapsInBatchesOfAtMost1024 (DD 2.5.5): the swap takes the
@@ -166,17 +203,18 @@ func TestCompactor_SwapsInBatchesOfAtMost1024(t *testing.T) {
 	assert.Equal(t, []int{index.MaxBatch, index.MaxBatch, 5}, w.sizes)
 }
 
-// TestCompactor_RejectsBadJobs (DD 2.5.1): inputs must be ascending and all
-// below the output; a bad job touches nothing.
+// TestCompactor_RejectsBadJobs (DD 2.5.1): the window must be non-empty,
+// name each file once and lie below the output; a bad job touches nothing.
 func TestCompactor_RejectsBadJobs(t *testing.T) {
 	f := newFixture(t)
 	f.put("k", "v")
 	job := f.job()
 	before := f.fsys.Log()
 	for name, bad := range map[string]Job{
-		"input at output":   {Store: f.store, Index: f.kd, Output: 2, Inputs: []uint32{1, 2}},
-		"inputs descending": {Store: f.store, Index: f.kd, Output: 2, Inputs: []uint32{1, 1}},
-		"no store":          {Index: f.kd, Output: 2, Inputs: []uint32{1}},
+		"input at output": {Store: f.store, Index: f.kd, Output: 2, Inputs: []uint32{1, 2}},
+		"input twice":     {Store: f.store, Index: f.kd, Output: 2, Inputs: []uint32{1, 1}},
+		"empty window":    {Store: f.store, Index: f.kd, Output: 2},
+		"no store":        {Index: f.kd, Output: 2, Inputs: []uint32{1}},
 	} {
 		_, err := Run(context.Background(), bad)
 		require.Error(t, err, name)

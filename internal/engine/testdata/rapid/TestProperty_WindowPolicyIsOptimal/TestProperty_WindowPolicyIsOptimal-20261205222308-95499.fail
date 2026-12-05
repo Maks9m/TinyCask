@@ -1,0 +1,107 @@
+# 2026/12/05 22:23:08.250519 [TestProperty_WindowPolicyIsOptimal] [rapid] draw files: 7
+# 2026/12/05 22:23:08.250533 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250542 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250551 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250558 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250566 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250572 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250578 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250584 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250590 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250598 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250604 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250611 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250617 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250622 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250628 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250634 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 0
+# 2026/12/05 22:23:08.250639 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250644 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250655 [TestProperty_WindowPolicyIsOptimal] [rapid] draw size: 1
+# 2026/12/05 22:23:08.250661 [TestProperty_WindowPolicyIsOptimal] [rapid] draw live: 0
+# 2026/12/05 22:23:08.250667 [TestProperty_WindowPolicyIsOptimal] [rapid] draw tomb: 0
+# 2026/12/05 22:23:08.250673 [TestProperty_WindowPolicyIsOptimal] [rapid] draw budget: 1
+# 2026/12/05 22:23:08.250680 [TestProperty_WindowPolicyIsOptimal] [rapid] draw ratio: 0.1
+# 2026/12/05 22:23:08.250826 [TestProperty_WindowPolicyIsOptimal] 
+# 	Error Trace:	/Users/maksymkramarenko/MyCode/KPI_Labs/Go/TinyCask/internal/engine/incremental_property_test.go:212
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:458
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:467
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:292
+# 	            				/Users/maksymkramarenko/go/pkg/mod/pgregory.net/rapid@v1.3.0/engine.go:207
+# 	            				/Users/maksymkramarenko/MyCode/KPI_Labs/Go/TinyCask/internal/engine/incremental_property_test.go:194
+# 	Error:      	"0" is not positive
+# 	Test:       	TestProperty_WindowPolicyIsOptimal
+# 	Messages:   	the first file reclaims something
+# 
+v0.4.8#879417073174382907
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

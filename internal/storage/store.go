@@ -20,8 +20,9 @@ import (
 //     writeMu enforces it: an overlapping call returns ErrConcurrentWrite
 //     instead of handing out a duplicate offset.
 //   - ReadAt, Register, Drop, SyncActive, Active, DiskBytes, FileCounts,
-//     Writable: safe concurrently with every method. A ReadAt racing Close
-//     returns its bytes or ErrStoreClosed, never a read on a closed file.
+//     Writable, ExhaustIDs: safe concurrently with every method. A ReadAt
+//     racing Close returns its bytes or ErrStoreClosed, never a read on a
+//     closed file.
 //
 // After a failed truncate, a failed fsync of a file or the directory, or
 // running out of IDs, the Store is damaged: it refuses writes for good with
@@ -82,15 +83,18 @@ func (s *Store) CreateActive(id uint32) error {
 }
 
 // Register opens an existing file (old segment or compaction output), seals
-// it (Sync, then mark sealed) and adds it for reading. Its ID must be free
-// and below the active segment's. The Sync makes every byte recovery
-// replayed durable before writes start (DD 2.4.5, DD 2.7.2); if it fails the
-// Store is damaged.
+// it (Sync, then mark sealed) and adds it for reading. Its ID must be free.
+// A segment must be below the active one; a compaction output may have any
+// free ID, also one above the active segment's, because its place in replay
+// order is its interval (DD 2.1, Storage item 8). The Sync makes every byte
+// recovery replayed durable before writes start (DD 2.4.5, DD 2.7.2); if it
+// fails the Store is damaged.
 func (s *Store) Register(name FileName) error {
 	if !name.Readable() {
 		return fmt.Errorf("storage: register %s: kind %v holds no readable records", name, name.Kind)
 	}
-	if err := s.checkAdd(name.ID, addSealed, nil); err != nil {
+	mode := sealedMode(name)
+	if err := s.checkAdd(name.ID, mode, nil); err != nil {
 		return err
 	}
 	seg, err := openSegment(s.fsys, s.dir, name)
@@ -101,7 +105,7 @@ func (s *Store) Register(name FileName) error {
 		// Nothing was written through seg, so closing it cannot lose data.
 		return errors.Join(err, seg.close())
 	}
-	if err := s.install(seg, addSealed, nil); err != nil {
+	if err := s.install(seg, mode, nil); err != nil {
 		return errors.Join(err, seg.close())
 	}
 	return nil
@@ -291,6 +295,16 @@ func (s *Store) Active() (id uint32, size int64, ok bool) {
 	return s.active.name.ID, s.active.size.Load(), true
 }
 
+// ExhaustIDs records that the engine has no uint32 ID left for a roll or a
+// compaction output: the Store refuses writes from now on and the returned
+// error wraps ErrStoreDamaged and ErrIDsExhausted (DD 2.1, Storage item 7).
+// The engine owns the ID counter; this keeps the read-only flag inside the
+// Store (ARCHITECTURE §6).
+func (s *Store) ExhaustIDs() error {
+	s.damaged.Store(true)
+	return fmt.Errorf("%w: %w", ErrStoreDamaged, ErrIDsExhausted)
+}
+
 // Writable reports whether the Store still accepts writes, i.e. it is not
 // damaged. It is the only read-only state in TinyCask: the engine has no flag
 // of its own (ARCHITECTURE §6). Close does not change it.
@@ -375,8 +389,17 @@ type addMode uint8
 const (
 	addActive addMode = iota + 1 // first active segment
 	addRoll                      // next active segment, replacing cur
-	addSealed                    // sealed file below the active one
+	addSealed                    // sealed segment below the active one
+	addOutput                    // compaction output: any free ID (DD 2.1, Storage item 8)
 )
+
+// sealedMode is the rule a file joining the set as sealed must satisfy.
+func sealedMode(name FileName) addMode {
+	if name.Kind == KindCompact {
+		return addOutput
+	}
+	return addSealed
+}
 
 // writable returns why the Store can't take writes, or nil.
 func (s *Store) writable() error {
@@ -425,14 +448,17 @@ func (s *Store) install(seg *segment, mode addMode, cur *segment) error {
 	switch mode {
 	case addActive, addRoll:
 		s.active = seg
-	case addSealed:
+	case addSealed, addOutput:
 	}
 	return nil
 }
 
-// checkAddLocked enforces the file-ID order of ARCHITECTURE §3.3: unique IDs,
-// active is highest, sealed below it (IDs only grow: DD 2.1, Storage item 4).
-// s.mu must be held.
+// checkAddLocked enforces the file-ID order of ARCHITECTURE §6: unique IDs,
+// a new active segment above every file, a sealed segment below the active
+// one (IDs only grow: DD 2.1, Storage item 4). A compaction output may take
+// any free ID, also one above the active segment's: the engine reserves it
+// from the counter rolls use, and its place in replay order is its interval
+// (DD 2.1, Storage item 8). s.mu must be held.
 func (s *Store) checkAddLocked(id uint32, mode addMode, cur *segment) error {
 	if s.closed {
 		return ErrStoreClosed
@@ -457,8 +483,9 @@ func (s *Store) checkAddLocked(id uint32, mode addMode, cur *segment) error {
 		}
 	case addSealed:
 		if s.active != nil && id > s.active.name.ID {
-			return fmt.Errorf("%w: sealed file %d is above active segment %d", ErrSegmentOrder, id, s.active.name.ID)
+			return fmt.Errorf("%w: sealed segment %d is above active segment %d", ErrSegmentOrder, id, s.active.name.ID)
 		}
+	case addOutput:
 	}
 	return nil
 }

@@ -109,8 +109,10 @@ type CompactOutput struct {
 
 // CreateCompactOutput creates the .tmp of compaction output name, a
 // KindCompact name whose interval is the window's (DD 2.5.2). Its ID must
-// be free (DD 2.5.1). No directory sync: until the rename the file may
-// vanish in a crash, and recovery deletes a stray .tmp anyway (DD 2.4.2).
+// be free (DD 2.5.1) and may be above the active segment's, since a step
+// does not roll (DD 2.1, Storage item 8). No directory sync: until the
+// rename the file may vanish in a crash, and recovery deletes a stray .tmp
+// anyway (DD 2.4.2).
 func (s *Store) CreateCompactOutput(name FileName) (*CompactOutput, error) {
 	if name.Kind != KindCompact {
 		return nil, fmt.Errorf("storage: compaction output %s is of kind %v", name, name.Kind)
@@ -118,7 +120,7 @@ func (s *Store) CreateCompactOutput(name FileName) (*CompactOutput, error) {
 	if err := s.writable(); err != nil {
 		return nil, err
 	}
-	if err := s.checkAdd(name.ID, addSealed, nil); err != nil {
+	if err := s.checkAdd(name.ID, addOutput, nil); err != nil {
 		return nil, err
 	}
 	tmp := filepath.Join(s.dir, name.WithKind(KindCompactTmp).String())

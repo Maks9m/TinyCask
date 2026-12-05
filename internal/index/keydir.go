@@ -90,21 +90,34 @@ const MaxBatch = 1024
 // items. It is a caller bug: the compactor splits its swaps into batches.
 var ErrBatchTooLarge = errors.New("index: batch too large")
 
-// Swap is one conditional update for UpdateIfBatch: point Key at Entry.
+// Swap is one conditional update for UpdateIfBatch: point Key at To if its
+// current entry is still the record From describes.
 type Swap struct {
-	Key   []byte
-	Entry Entry
+	Key  []byte
+	From Entry // the entry the copy was made from
+	To   Entry // the copy's entry
 }
 
-// UpdateIfBatch applies UpdateIf to every item under one Lock and returns
-// how many it changed (ARCHITECTURE §4). Absent keys are never inserted, and
-// a key whose current entry fails cond keeps it: in the compactor's swap that
-// is a Put or Delete made during the merge, and it wins (DD 2.5.5).
+// SameRecord reports whether a and b point at the same record: the same
+// (FileID, ValueOffset). The other fields follow from the record.
+func SameRecord(a, b Entry) bool {
+	return a.FileID == b.FileID && a.ValueOffset == b.ValueOffset
+}
+
+// UpdateIfBatch applies every item under one Lock and returns how many it
+// changed (ARCHITECTURE §4). An item applies only if its key's current entry
+// is exactly From's record (SameRecord). Absent keys are never inserted, and
+// a key whose entry moved keeps it: in the compactor's swap that is a Put or
+// Delete made after the copy, and it wins (DD 2.5.5). The match must be
+// exact: a step does not roll, so the active segment's ID may be below the
+// output's and an "older file" condition would overwrite new writes.
+//
+// onSwap, if not nil, is told each item that applied, under the write lock:
+// keep it to arithmetic and don't call back into KeyDir.
 //
 // More than MaxBatch items change nothing and return ErrBatchTooLarge, so
-// one call never holds the lock for more than MaxBatch keys. cond runs under
-// the write lock: keep it fast and don't call back into KeyDir.
-func (kd *KeyDir) UpdateIfBatch(items []Swap, cond func(current Entry) bool) (int, error) {
+// one call never holds the lock for more than MaxBatch keys.
+func (kd *KeyDir) UpdateIfBatch(items []Swap, onSwap func(Swap)) (int, error) {
 	if len(items) > MaxBatch {
 		return 0, fmt.Errorf("%w: %d items, limit %d", ErrBatchTooLarge, len(items), MaxBatch)
 	}
@@ -113,11 +126,14 @@ func (kd *KeyDir) UpdateIfBatch(items []Swap, cond func(current Entry) bool) (in
 	changed := 0
 	for _, it := range items {
 		cur, ok := kd.index[string(it.Key)]
-		if !ok || !cond(cur) {
+		if !ok || !SameRecord(cur, it.From) {
 			continue
 		}
-		kd.index[string(it.Key)] = it.Entry // copies the key
+		kd.index[string(it.Key)] = it.To // copies the key
 		changed++
+		if onSwap != nil {
+			onSwap(it)
+		}
 	}
 	return changed, nil
 }

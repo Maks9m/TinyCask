@@ -14,7 +14,7 @@
 * **Висока швидкість виконання:** Забезпечити затримку $O(1)$ для запису (append-only) та $O(1)$ для читання (один системний виклик `pread` за офсетом із диска).
 * **Гарантія збереження даних (Crash-Safety):** Захистити існуючі дані від пошкодження при аварійному завершенні процесу (`kill -9`) або раптовому вимкненні живлення завдяки append-only архітектурі логу. Пошкодження, яке не є обірваним записом, ніколи не «виправляється» мовчки: база відмовляється стартувати (fail-stop). `Ctrl+C` (SIGINT) та SIGTERM обробляються як штатне завершення (graceful shutdown), а не як аварія.
 * **Детермінована відмовостійкість (Fault Injection):** Побудувати систему хаос-тестування на основі віртуалізованого середовища (VFS), яка дозволяє імітувати системні збої (брак місця на диску, обрив запису, втрату несинхронізованих даних і несинхронізованих операцій над каталогом) та перевіряти цілісність індексу після відновлення.
-* **Контроль дискового простору:** Реалізувати фонове інкрементальне злиття логів (Compaction) для видалення застарілих версій ключів та маркерів видалення (Tombstones): кожен крок переписує лише обмежене вікно сусідніх файлів із найбільшим обсягом сміття, тож файли без сміття не переписуються, а додаткові місце на диску й пам'ять обмежені розміром вікна (2.5). Повне злиття всіх файлів виконується командою `COMPACT`.
+* **Контроль дискового простору:** Реалізувати фонове інкрементальне злиття логів (Compaction) для видалення застарілих версій ключів та маркерів видалення (Tombstones): кожен крок переписує лише обмежене вікно сусідніх файлів із найбільшим обсягом сміття, тож файл без сміття переписується лише тоді, коли лежить між файлами зі сміттям того самого вікна, а додаткові місце на диску й пам'ять обмежені розміром вікна (2.5). Повне злиття всіх файлів виконується командою `COMPACT`.
 * **Швидкий старт:** Поруч із кожним результатом злиття записувати hint-файл, з якого відновлення будує KeyDir без читання всього файлу даних (2.2.2, 2.4).
 * **Довговічність без втрати пропускної здатності:** Групова фіксація (group commit) для `sync=always`: записувачі, що прийшли під час `fsync`, отримують спільний наступний `fsync` (2.3.1).
 
@@ -294,7 +294,7 @@ type Entry struct {           // до v1.2 називалася CommandIndex; п
    Обирається допустиме вікно з найбільшим $R(W)$; за рівності — з меншим $\sum Size$, далі — найстаріше. Якщо допустимого вікна немає, крок не виконується (повне злиття `COMPACT` доступне завжди). Наслідки правила:
    * на кожен звільнений байт крок записує не більше $(1-r)/r$ байтів (для $r = 0.5$ — не більше одного);
    * додаткове місце на диску під час кроку не перевищує `CompactMaxBytes`;
-   * файл без сміття ніколи не переписується кроком;
+   * непорожній файл без сміття ніколи не утворює вікно сам і не стоїть на краю обраного вікна (без такого крайнього файлу вікно має те саме $R(W)$ і менший $\sum Size$); усередині вікна він переписується лише тоді, коли з'єднує сусідні файли зі сміттям, бо вікно складається лише із сусідніх файлів, і ці байти вже враховано в межі $(1-r)/r$;
    * повторювані кроки без нових записів завершуються, бо кожен зменшує обсяг файлів даних щонайменше на $r \cdot \sum Size > 0$.
 
 **Інваріанти безпеки злиття:**
@@ -473,7 +473,7 @@ $$\forall k \in \text{KeyDir}: \text{CRC32}(\text{pread}(k.\text{FileID}, \text{
 7. **Hint-файли:** KeyDir і лічильники файлів, побудовані з hint-файлів, дорівнюють отриманим повним читанням на випадкових історіях з повними злиттями і кроками (тобто з кількома результатами злиття й Tombstone-ами в них), після аварії на кожному кроці запису hint-файлу і для пошкоджених hint-файлів (які мають бути відкинуті).
 8. **Групова фіксація:** за `sync=always` з багатьма паралельними записувачами кожен підтверджений запис переживає вимкнення живлення в довільній точці, а кількість `fsync` не перевищує кількості пакетів.
 9. **Інкрементальне злиття:** для випадкової історії і **будь-якого** вікна (не лише обраного політикою), з чистими попередниками і без них, злиття не змінює відповіді `GET` жодного ключа; те саме після рестарту обох видів і після аварії в довільній точці злиття, зокрема між видаленнями файлів вікна; жоден видалений ключ не «воскресає»; лічильники файлів дорівнюють повному перерахунку з файлів.
-10. **Політика вибору вікна:** обране вікно допустиме (2.5.8) і жодне інше допустиме вікно не звільняє більше; кроки без нових записів завершуються, кожен із них записує не більше $(1-r)/r$ байтів на звільнений байт, а файли без сміття не переписуються.
+10. **Політика вибору вікна:** обране вікно допустиме (2.5.8) і жодне інше допустиме вікно не звільняє більше; кроки без нових записів завершуються, кожен із них записує не більше $(1-r)/r$ байтів на звільнений байт, а непорожній файл без сміття ніколи не утворює вікно сам і не стоїть на краю обраного вікна.
 
 Seed кожного запуску в CI випадковий і виводиться в лог; вхід, що провалив тест, скорочується і зберігається як регресійний випадок.
 
@@ -502,7 +502,7 @@ Seed кожного запуску в CI випадковий і виводит�
 | --- | --- |
 | 2.2.1 (формат кадру, CRC) | `TestRecord_GoldenV1`, `TestDecode_DetectsEverySingleBitFlip` |
 | 2.2.1 (ліміти не є частиною формату), 2.8.2 | заплановано: повторне відкриття зі зменшеними/збільшеними лімітами (сценарій 6) |
-| 2.2.2, 2.4.6 (hint-файли) | `TestHint_GoldenV1`, `TestHint_TrustRules`, `TestHint_RecoveryRemovesUntrustedHintFiles`, `TestProperty_HintKeyDirEqualsFullScan` (властивість 7), `FuzzDecodeHint`; заплановано: формат v2 (`Type`, інтервал), hint-файл v1 відкидається |
+| 2.2.2, 2.4.6 (hint-файли) | `TestHint_GoldenV2` (формат v2: `Type`, інтервал), `TestHint_TrustRules` (зокрема hint-файл v1 відкидається), `TestHint_RejectsWrongDataFile`, `TestHint_RecoveryRemovesUntrustedHintFiles`, `TestRecover_EveryOutputUsesItsOwnHint`, `TestProperty_HintKeyDirEqualsFullScan` (властивість 7), `FuzzDecodeHint` |
 | 2.3.1.5 (порядок логу = порядок індексу) | заплановано: тест із точкою зупину після дописування, властивість 4 |
 | 2.3.1.3 (передумова `DELETE` під блокуванням) | заплановано: два паралельні `DELETE` одного ключа |
 | 2.3.1.4, 2.7 (групова фіксація) | заплановано: властивість 8 |
@@ -510,12 +510,12 @@ Seed кожного запуску в CI випадковий і виводит�
 | 2.3.2.4 (`GET` перевіряє CRC) | заплановано: спотворений байт збереженого значення |
 | 2.3.2.5 (повтор після видалення файлу) | `TestGetDuringCompact_RetriesAfterDrop`, `TestStore_CompactScannerStopsAfterDrop` |
 | 2.3.3.2–2.3.3.4 (пріоритет і трансляція помилок) | заплановано: табличний тест (операція × збій нижчого шару → помилка Engine) |
-| 2.4.2 (заміщення результатом злиття) | `TestRecover_SupersedeRule`; заплановано: заміщення за вкладеним інтервалом, рівні інтервали, часткове перекриття — `ErrCorrupt`, залишки входів після часткових видалень |
-| 2.1 Storage п. 4, 5, 8 (назви з інтервалом, порядок відтворення) | заплановано: розбір назв і $Lo \le Hi < ID$, відтворення за інтервалом |
+| 2.4.2 (заміщення результатом злиття) | `TestRecover_SupersedeRule`, `TestRecover_IntervalRules` (вкладений інтервал, рівні інтервали, часткове перекриття — `ErrCorrupt`), `TestRecover_WindowLeftoversRemoved` (залишки входів після часткових видалень), `TestRecover_MiddleWindowTakesItsPlace` |
+| 2.1 Storage п. 4, 5, 8 (назви з інтервалом, порядок відтворення) | `TestFileName_RoundTrip`, `TestParseFileName_RejectsMalformed` ($Lo \le Hi < ID$), `TestFileName_Interval`, `TestRecover_MiddleWindowTakesItsPlace`, `TestRecover_TornTailByReplayPosition`, `TestStore_IntervalOutputAboveActive` (ID результату більший за ID активного сегмента) |
 | 2.4.4 (класифікація зупину) | `TestRecover_CorruptLowerFileFailsOpen`, `TestCrash_PartialWrite`; заплановано: сценарій 5, властивості 3 і 6 |
 | 2.4.5, 2.7.2 (відновлені файли синхронізовано) | заплановано: сценарій 4 |
-| 2.5 (злиття) | `TestCompact_MergesEverySealedFile`, `TestCompactor_CopiesOnlyExactlyLiveRecords`, `TestCompactor_SwapsInBatchesOfAtMost1024`, `TestCompact_WritesDuringCopyWin`, `TestCompact_WritesAfterSwapWin`, `TestCompact_StressMatchesModel`, `TestCompact_SecondReturnsRunning`, `TestCompact_CancelStopsMerge`, `TestCompact_CloseStopsMerge`, `TestCrash_InterruptedCompaction` (сценарій 2), `TestFault_CompactHint`, `TestHint_StepOrder` (2.5.4); заплановано: вікно посередині логу і правило Tombstone (2.5.2), точний збіг при заміні індексу (2.5.5), властивість 9 |
-| 2.5.8 (вибір вікна, лічильники файлів) | заплановано: таблиця випадків політики, властивість 10 |
+| 2.5 (злиття) | `TestCompact_MergesEverySealedFile`, `TestCompactor_CopiesOnlyExactlyLiveRecords`, `TestCompactor_SwapsInBatchesOfAtMost1024`, `TestCompact_WritesDuringCopyWin`, `TestCompact_WritesAfterSwapWin`, `TestCompact_StressMatchesModel`, `TestCompact_SecondReturnsRunning`, `TestCompact_CancelStopsMerge`, `TestCompact_CloseStopsMerge`, `TestCrash_InterruptedCompaction` (сценарій 2: повне злиття і крок на вікні посередині), `TestFault_CompactHint`, `TestHint_StepOrder` (2.5.4); `TestWindow_MiddleKeepsTombstones`, `TestWindow_CleanPredecessorsDropTombstones`, `TestWindow_EmptyOutputIsCommitted` (2.5.2); `TestKeyDir_CompactSwapExactMatch`, `TestCompactor_IncrementalPutDuringStepBelowOutputWins`, `TestIncremental_PutDuringStepWins` (2.5.5); `TestProperty_IncrementalAnyWindow` (властивість 9) |
+| 2.5.8 (вибір вікна, лічильники файлів) | `TestWindow_Select`, `TestProperty_WindowPolicyIsOptimal`, `TestProperty_IncrementalStepsTerminate` (властивість 10), `TestIncremental_StepMergesTheSelectedWindow`, `TestIncremental_StepWithoutWindowChangesNothing`, `TestAutoCompact_RunsStepsWhileConditionHolds`; лічильники: `TestCounters_MatchDiskAfterRandomHistory`, `TestCounters_WriteDuringCompaction`, `TestWindow_SwapMovesCounters`, `TestRecover_CountersFromScanAndHint` |
 | 2.5.3, 2.5.7, 2.7.3 (порядок і збої злиття) | `TestCompact_StepOrder`, `TestStore_CompactOutputCommitOrder`, `TestFault_Compact`, `TestFault_CompactOutput`, `TestFault_CompactNoSpace` |
 | 2.7 (політики `sync`) | `TestSync_AlwaysFailedSyncMakesReadOnly`, `TestSync_NeverSyncsOnlyOnRollAndClose`, `TestSync_IntervalBoundsPowerLoss`, `TestCrash_PowerLoss` |
 
@@ -679,7 +679,7 @@ $$\text{RAMUsage} \approx N \times (\text{Len}(\text{Key}) + 48\text{ bytes})$$
 
 * Лічильники файлів `Size`/`Live`/`Tomb` і поняття «чисті попередники» (2.5); параметр `CompactMaxBytes` (2.8); операція `CompactStep` (2.1); рядок `compactions` в `INFO` (2.8.4).
 * Автоматичний тригер виконує кроки злиття, доки виконується умова запуску і є допустиме вікно (2.5).
-* Гарантії політики: не більше $(1-r)/r$ записаних байтів на звільнений, додаткове місце не більше `CompactMaxBytes`, файли без сміття не переписуються (2.5.8).
+* Гарантії політики: не більше $(1-r)/r$ записаних байтів на звільнений, додаткове місце не більше `CompactMaxBytes`, файл без сміття не утворює вікно сам і не стоїть на краю вікна (2.5.8).
 
 **Тестування**
 

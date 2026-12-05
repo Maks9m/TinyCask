@@ -71,6 +71,8 @@ func (e *Engine) recover(fsys vfs.FS) error {
 	if err = e.store.CreateActive(plan.nextID); err != nil {
 		return e.translateWrite(fmt.Errorf("engine: create active segment %d: %w", plan.nextID, err))
 	}
+	// The ID counter continues above the active segment (ARCHITECTURE §5.4).
+	e.nextID = uint64(plan.nextID) + 1
 	// Registered sizes already reflect the tail cut.
 	e.diskBytes.Store(e.store.DiskBytes())
 	return nil

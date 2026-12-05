@@ -20,6 +20,9 @@ const (
 	// DefaultCompactMinBytes is the default disk size below which no
 	// automatic merge starts (16 MiB).
 	DefaultCompactMinBytes int64 = 16 << 20
+	// DefaultCompactMaxBytes is the default bound on the total size of a
+	// step's window (256 MiB, DD 2.8).
+	DefaultCompactMaxBytes int64 = 256 << 20
 	// DefaultCompactInterval is the trigger period the tinycask binary
 	// uses (10 s, ARCHITECTURE §12). Options leave the trigger off unless
 	// CompactInterval is set.
@@ -51,12 +54,17 @@ type Options struct {
 	SyncInterval time.Duration
 
 	// CompactRatio is the garbage ratio, 1 - LiveBytes/DiskBytes, at which
-	// the automatic trigger starts a merge (default 0.5). It must be in
-	// [0, 1]; 0 means the default.
+	// the automatic trigger starts steps (default 0.5), and the share r of
+	// a window a step must reclaim (DD 2.5.8). It must be in [0, 1]; 0
+	// means the default.
 	CompactRatio float64
 	// CompactMinBytes is the DiskBytes below which the trigger never
-	// starts a merge (default 16 MiB), so a small store is left alone.
+	// starts a step (default 16 MiB), so a small store is left alone.
 	CompactMinBytes int64
+	// CompactMaxBytes bounds the total size of a step's window (default
+	// 256 MiB); a single bigger file may still form a window on its own
+	// (DD 2.5.8). It bounds the extra disk space a step needs.
+	CompactMaxBytes int64
 	// CompactInterval is how often the trigger checks both thresholds
 	// (DD 2.8). 0 disables the trigger; Compact still works.
 	CompactInterval time.Duration
@@ -109,6 +117,12 @@ func (o Options) compactDefaults() (Options, error) {
 	}
 	if o.CompactMinBytes == 0 {
 		o.CompactMinBytes = DefaultCompactMinBytes
+	}
+	if o.CompactMaxBytes < 0 {
+		return o, fmt.Errorf("engine: CompactMaxBytes %d is negative", o.CompactMaxBytes)
+	}
+	if o.CompactMaxBytes == 0 {
+		o.CompactMaxBytes = DefaultCompactMaxBytes
 	}
 	if o.CompactInterval < 0 {
 		return o, fmt.Errorf("engine: CompactInterval %v is negative", o.CompactInterval)
