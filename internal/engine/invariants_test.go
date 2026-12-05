@@ -3,8 +3,11 @@ package engine
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
+	"hash/crc32"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs"
+	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
 // logRecord is where the checker found a key's last record.
@@ -22,10 +26,52 @@ type logRecord struct {
 	valueSize   uint32
 }
 
+// checkerRecord is one record decoded by checkerDecode.
+type checkerRecord struct {
+	typ       storage.RecordType
+	key       []byte
+	valueSize uint32
+	size      int // whole frame
+}
+
+// checkerDecode decodes the record at buf[off:] by the DD 2.2.1 rules alone.
+// It shares no code with the production codec and has no size limits, so
+// the checker does not depend on what it checks (DD 3.4, "Додатково" 3).
+// ok is false if no whole valid record starts at off.
+func checkerDecode(buf []byte, off int) (rec checkerRecord, ok bool) {
+	const header = 4 + 8 + 1 + 4 + 4 // CRC, timestamp, type, key size, value size
+	if off < 0 || len(buf)-off < header {
+		return checkerRecord{}, false
+	}
+	b := buf[off:]
+	typ := storage.RecordType(b[12])
+	keySize := binary.LittleEndian.Uint32(b[13:])
+	valueSize := binary.LittleEndian.Uint32(b[17:])
+	switch {
+	case typ != storage.TypePut && typ != storage.TypeDelete,
+		keySize == 0,
+		typ == storage.TypeDelete && valueSize != 0:
+		return checkerRecord{}, false
+	}
+	size := int64(header) + int64(keySize) + int64(valueSize)
+	if size > int64(len(b)) {
+		return checkerRecord{}, false
+	}
+	if crc32.ChecksumIEEE(b[4:size]) != binary.LittleEndian.Uint32(b) {
+		return checkerRecord{}, false
+	}
+	return checkerRecord{
+		typ:       typ,
+		key:       b[header : header+int64(keySize)],
+		valueSize: valueSize,
+		size:      int(size),
+	}, true
+}
+
 // checkInvariants re-reads dir independently and checks e against it:
 //
 //   - no *.tmp or superseded file remains;
-//   - every data file scans cleanly (torn tail already cut);
+//   - every data file decodes cleanly to its end (torn tail already cut);
 //   - KeyDir holds exactly the keys whose last record (by FileID, offset) is
 //     a PUT, each pointing at that record;
 //   - every entry reads back with a valid CRC, type PUT and the same key;
@@ -94,46 +140,41 @@ func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 	return files
 }
 
-// scanInto scans one file from offset 0, records each key's latest record in
-// last, and returns the file size. Any scan error fails the test.
+// scanInto decodes one file from offset 0 with checkerDecode, records each
+// key's latest record in last, and returns the file size. A record that
+// does not decode fails the test.
 func scanInto(tb testing.TB, fsys vfs.FS, dir string, name storage.FileName, last map[string]logRecord) int64 {
 	tb.Helper()
-	f, err := fsys.Open(filepath.Join(dir, name.String()))
-	require.NoError(tb, err)
-	defer func() { require.NoError(tb, f.Close()) }()
-	size, err := f.Size()
-	require.NoError(tb, err)
-
-	sc := storage.NewScanner(f, size, storage.ScanOptions{})
-	for sc.Next() {
-		rec := sc.Record()
-		last[string(rec.Key)] = logRecord{
-			typ:         rec.Type,
+	data := readFile(tb, fsys, filepath.Join(dir, name.String()))
+	for off := 0; off < len(data); {
+		rec, ok := checkerDecode(data, off)
+		require.True(tb, ok, "%s must decode cleanly after recovery: bad record at offset %d", name, off)
+		last[string(rec.key)] = logRecord{
+			typ:         rec.typ,
 			fileID:      name.ID,
-			valueOffset: sc.ValueOffset(),
-			valueSize:   uint32(len(rec.Value)),
+			valueOffset: storage.ValueOffset(int64(off), len(rec.key)),
+			valueSize:   rec.valueSize,
 		}
+		off += rec.size
 	}
-	require.NoError(tb, sc.Err(), "%s must scan cleanly after recovery", name)
-	return size
+	return int64(len(data))
 }
 
 // readBack reads the record an entry points at straight from the file and
-// decodes it, which verifies the CRC.
+// decodes it with checkerDecode, which verifies the CRC.
 func readBack(tb testing.TB, fsys vfs.FS, dir, key string, fileID uint32, valueOffset int64, valueSize uint32) {
 	tb.Helper()
-	path := filepath.Join(dir, fileNameByID(tb, fsys, dir, fileID))
-	f, err := fsys.Open(path)
-	require.NoError(tb, err)
-	defer func() { require.NoError(tb, f.Close()) }()
-
-	buf := make([]byte, storage.RecordSize(len(key), valueSize))
-	_, err = f.ReadAt(buf, storage.RecordOffset(valueOffset, len(key)))
-	require.NoError(tb, err, "key %q", key)
-	rec, err := storage.Decode(buf, storage.DefaultLimits())
-	if assert.NoError(tb, err, "key %q: record must decode with a valid CRC", key) {
-		assert.Equal(tb, storage.TypePut, rec.Type, "key %q", key)
-		assert.True(tb, bytes.Equal([]byte(key), rec.Key), "key %q: stored key %q", key, rec.Key)
+	data := readFile(tb, fsys, filepath.Join(dir, fileNameByID(tb, fsys, dir, fileID)))
+	off := storage.RecordOffset(valueOffset, len(key))
+	size := storage.RecordSize(len(key), valueSize)
+	if !assert.True(tb, off >= 0 && off+size <= int64(len(data)), "key %q: entry points outside the file", key) {
+		return
+	}
+	rec, ok := checkerDecode(data[:off+size], int(off))
+	if assert.True(tb, ok, "key %q: record must decode with a valid CRC", key) {
+		assert.Equal(tb, storage.TypePut, rec.typ, "key %q", key)
+		assert.Equal(tb, int(size), rec.size, "key %q: record size", key)
+		assert.True(tb, bytes.Equal([]byte(key), rec.key), "key %q: stored key %q", key, rec.key)
 	}
 }
 
@@ -149,6 +190,69 @@ func fileNameByID(tb testing.TB, fsys vfs.FS, dir string, id uint32) string {
 	}
 	require.Failf(tb, "missing file", "no data file with ID %d in %s", id, dir)
 	return ""
+}
+
+// checkRemovedRanges compares directory snapshots from before and after an
+// Open (ARCHITECTURE §13 item 3, DD 3.4 "Додатково" 1). Recovery may only:
+// delete *.tmp and superseded files, cut a suffix holding no whole valid
+// record, and add the new, empty active segment. It never rewrites bytes.
+func checkRemovedRanges(tb testing.TB, before, after map[string]string) {
+	tb.Helper()
+	var compactID uint32
+	for base := range before {
+		if name, ok := checkerName(tb, base); ok && name.Kind == storage.KindCompact {
+			compactID = max(compactID, name.ID)
+		}
+	}
+	for base, old := range before {
+		name, isData := checkerName(tb, base)
+		now, kept := after[base]
+		if !kept {
+			removable := isData && (name.Kind == storage.KindCompactTmp || name.ID < compactID)
+			assert.True(tb, removable, "recovery deleted %s, which is neither *.tmp nor superseded", base)
+			continue
+		}
+		if !assert.True(tb, strings.HasPrefix(old, now), "recovery rewrote bytes of %s", base) {
+			continue
+		}
+		cut := []byte(old[len(now):])
+		for off := range cut {
+			if _, ok := checkerDecode(cut, off); ok {
+				assert.Failf(tb, "cut a valid record", "%s: the removed range [%d, %d) holds a whole valid record at offset %d",
+					base, len(now), len(old), len(now)+off)
+				break
+			}
+		}
+	}
+	for base, now := range after {
+		if _, existed := before[base]; existed {
+			continue
+		}
+		name, ok := checkerName(tb, base)
+		assert.True(tb, ok && name.Kind == storage.KindSegment && now == "",
+			"recovery may only add the empty active segment, not %s (%d bytes)", base, len(now))
+	}
+}
+
+// checkerName parses a directory entry; ok is false for a non-data name. A
+// malformed data name fails the check: a successful Open never leaves one.
+func checkerName(tb testing.TB, base string) (storage.FileName, bool) {
+	tb.Helper()
+	name, ok, err := storage.ParseFileName(base)
+	assert.NoError(tb, err, "malformed data-file name after a successful Open")
+	return name, ok && err == nil
+}
+
+// checkSynced asserts that every data file's synced size equals its size
+// (ARCHITECTURE §13 item 4, DD 3.4 "Додатково" 2): a power loss right after
+// Open loses nothing that recovery replayed.
+func checkSynced(tb testing.TB, sim *simfs.SimFS, fsys vfs.FS, dir string) {
+	tb.Helper()
+	for _, base := range dataFiles(tb, fsys, dir) {
+		synced, err := sim.SyncedSize(filepath.Join(dir, base))
+		require.NoError(tb, err)
+		assert.Equal(tb, fileSize(tb, fsys, dir, base), synced, "%s: synced size after Open", base)
+	}
 }
 
 func TestInvariants_DetectsMismatch(t *testing.T) {
@@ -185,6 +289,48 @@ func TestInvariants_DetectsMismatch(t *testing.T) {
 			assert.True(t, rec.failed, "checker missed the broken invariant")
 		})
 	}
+}
+
+// TestInvariants_RemovedRangesChecker: check 3 must accept what recovery may
+// do and reject everything else.
+func TestInvariants_RemovedRangesChecker(t *testing.T) {
+	two := string(encodeRecs(t, putRec("a", "1"), putRec("b", "2")))
+	one := two[:recordSize("a", "1")]
+	s1, s2, c2, t3 := seg(1).String(), seg(2).String(), compact(2).String(), tmp(3).String()
+	tests := []struct {
+		name          string
+		before, after map[string]string
+		wantFail      bool
+	}{
+		{"nothing changed", map[string]string{s1: two}, map[string]string{s1: two}, false},
+		{"garbage tail cut", map[string]string{s1: one + "junk"}, map[string]string{s1: one}, false},
+		{"tmp and superseded deleted, active added",
+			map[string]string{s1: two, c2: two, t3: one}, map[string]string{c2: two, seg(4).String(): ""}, false},
+		{"valid record cut", map[string]string{s1: two}, map[string]string{s1: one}, true},
+		{"bytes rewritten", map[string]string{s1: two}, map[string]string{s1: two[:len(two)-1] + "X"}, true},
+		{"live file deleted", map[string]string{s1: two, s2: one}, map[string]string{s2: one}, true},
+		{"non-empty file added", map[string]string{s1: two}, map[string]string{s1: two, s2: one}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingTB{TB: t}
+			checkRemovedRanges(rec, tc.before, tc.after)
+			assert.Equal(t, tc.wantFail, rec.failed)
+		})
+	}
+}
+
+// TestInvariants_SyncedChecker: check 4 must notice unsynced bytes.
+func TestInvariants_SyncedChecker(t *testing.T) {
+	fsys := simfs.New()
+	writeDataFile(t, fsys, testDir, seg(1).String(), true, putRec("a", "1"))
+	rec := &recordingTB{TB: t}
+	checkSynced(rec, fsys, fsys, testDir)
+	assert.False(t, rec.failed, "a synced file passes")
+
+	appendBytes(t, fsys, testDir, seg(1).String(), []byte("unsynced"))
+	checkSynced(rec, fsys, fsys, testDir)
+	assert.True(t, rec.failed, "unsynced bytes must be reported")
 }
 
 // recordingTB records assertion failures instead of failing the real test.

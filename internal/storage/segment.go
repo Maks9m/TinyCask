@@ -21,7 +21,8 @@ type segment struct {
 	// size is the accepted length: it grows only after a complete Write, so
 	// readers never see a torn tail. Written by the appender, read concurrently.
 	size atomic.Int64
-	// sealed: no longer active, already synced, never appended to again.
+	// sealed: takes no more appends and has been synced. Set only by
+	// Store.seal, after a successful Sync (DD 2.7.2).
 	sealed atomic.Bool
 }
 
@@ -36,7 +37,8 @@ func createSegment(fsys vfs.FS, dir string, name FileName) (*segment, error) {
 	return &segment{name: name, path: path, f: f}, nil
 }
 
-// openSegment opens an existing file as a sealed segment.
+// openSegment opens an existing file. It is not sealed until Store.seal has
+// synced it: a file from an earlier run may hold unsynced bytes.
 func openSegment(fsys vfs.FS, dir string, name FileName) (*segment, error) {
 	path := filepath.Join(dir, name.String())
 	f, err := fsys.Open(path)
@@ -45,12 +47,12 @@ func openSegment(fsys vfs.FS, dir string, name FileName) (*segment, error) {
 	}
 	size, err := f.Size()
 	if err != nil {
-		// Read-only handle: a failed Close loses nothing, but still report it.
+		// Nothing was written through f: a failed Close loses nothing, but
+		// still report it.
 		return nil, errors.Join(fmt.Errorf("storage: size of %s: %w", path, err), f.Close())
 	}
 	s := &segment{name: name, path: path, f: f}
 	s.size.Store(size)
-	s.sealed.Store(true)
 	return s, nil
 }
 

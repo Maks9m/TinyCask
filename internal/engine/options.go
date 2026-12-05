@@ -4,19 +4,26 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-
-	"github.com/Maks9m/TinyCask/internal/storage"
 )
 
-// DefaultMaxSegmentSize is the default roll threshold (64 MiB, ARCHITECTURE §12).
-const DefaultMaxSegmentSize int64 = 64 << 20
+// Defaults from DD 2.8.
+const (
+	// DefaultMaxSegmentSize is the default roll threshold (64 MiB).
+	DefaultMaxSegmentSize int64 = 64 << 20
+	// DefaultMaxKeySize is the default key limit (1 KiB).
+	DefaultMaxKeySize uint32 = 1 << 10
+	// DefaultMaxValueSize is the default value limit (1 MiB).
+	DefaultMaxValueSize uint32 = 1 << 20
+)
 
 // Options configures an Engine. The zero value uses the defaults.
 type Options struct {
 	// MaxSegmentSize is the roll threshold. A bigger record still fits, alone
 	// in its own segment.
 	MaxSegmentSize int64
-	// MaxKeySize is the key limit in bytes (default 1 KiB).
+	// MaxKeySize is the key limit in bytes (default 1 KiB). Like MaxValueSize
+	// it is write policy, checked by Put only: records already on disk are
+	// read and replayed whatever their size (DD 2.8.2).
 	MaxKeySize uint32
 	// MaxValueSize is the value limit in bytes (default 1 MiB).
 	MaxValueSize uint32
@@ -45,10 +52,10 @@ func (o Options) withDefaults() (Options, error) {
 		o.MaxSegmentSize = DefaultMaxSegmentSize
 	}
 	if o.MaxKeySize == 0 {
-		o.MaxKeySize = storage.DefaultMaxKeySize
+		o.MaxKeySize = DefaultMaxKeySize
 	}
 	if o.MaxValueSize == 0 {
-		o.MaxValueSize = storage.DefaultMaxValueSize
+		o.MaxValueSize = DefaultMaxValueSize
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -72,8 +79,4 @@ func (o Options) withDefaults() (Options, error) {
 		o.afterTick = func() {}
 	}
 	return o, nil
-}
-
-func (o Options) limits() storage.Limits {
-	return storage.Limits{MaxKeySize: o.MaxKeySize, MaxValueSize: o.MaxValueSize}
 }

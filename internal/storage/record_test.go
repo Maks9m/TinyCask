@@ -64,28 +64,29 @@ func heapBytes(f func()) uint64 {
 
 func TestRecord_RoundTrip(t *testing.T) {
 	t.Parallel()
-	small := Limits{MaxKeySize: 8, MaxValueSize: 16}
 	tests := []struct {
 		name string
 		rec  Record
-		lim  Limits
 	}{
-		{"put", samplePut, DefaultLimits()},
-		{"put empty value", Record{Timestamp: 7, Type: TypePut, Key: []byte("k")}, DefaultLimits()},
-		{"delete", sampleDel, DefaultLimits()},
-		{"zero timestamp", Record{Type: TypePut, Key: []byte("k"), Value: []byte("v")}, DefaultLimits()},
-		{"max timestamp", Record{Timestamp: math.MaxUint64, Type: TypePut, Key: []byte("k"), Value: []byte("v")}, DefaultLimits()},
-		{"binary key and value", Record{Type: TypePut, Key: []byte{0, 0xff, '\r', '\n'}, Value: []byte{0, 1, 2}}, DefaultLimits()},
-		{"key and value at limit", Record{Type: TypePut, Key: []byte(strings.Repeat("k", 8)), Value: []byte(strings.Repeat("v", 16))}, small},
+		{"put", samplePut},
+		{"put empty value", Record{Timestamp: 7, Type: TypePut, Key: []byte("k")}},
+		{"delete", sampleDel},
+		{"zero timestamp", Record{Type: TypePut, Key: []byte("k"), Value: []byte("v")}},
+		{"max timestamp", Record{Timestamp: math.MaxUint64, Type: TypePut, Key: []byte("k"), Value: []byte("v")}},
+		{"binary key and value", Record{Type: TypePut, Key: []byte{0, 0xff, '\r', '\n'}, Value: []byte{0, 1, 2}}},
+		// The format has no size limits (DD 2.2.1): keys and values above
+		// the engine's default Put limits (1 KiB, 1 MiB) still round-trip.
+		{"key and value above the default Put limits", Record{Type: TypePut,
+			Key: []byte(strings.Repeat("k", 2<<10)), Value: []byte(strings.Repeat("v", 2<<20))}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			buf, err := Encode(tc.rec, tc.lim)
+			buf, err := Encode(tc.rec)
 			require.NoError(t, err)
 			assert.Equal(t, RecordSize(len(tc.rec.Key), uint32(len(tc.rec.Value))), int64(len(buf)))
 
-			got, err := Decode(buf, tc.lim)
+			got, err := Decode(buf)
 			require.NoError(t, err)
 			assert.Equal(t, tc.rec.Timestamp, got.Timestamp)
 			assert.Equal(t, tc.rec.Type, got.Type)
@@ -101,12 +102,12 @@ func TestRecord_RoundTrip(t *testing.T) {
 func TestDecode_DetectsEverySingleBitFlip(t *testing.T) {
 	t.Parallel()
 	for _, rec := range []Record{samplePut, sampleDel} {
-		orig, err := Encode(rec, DefaultLimits())
+		orig, err := Encode(rec)
 		require.NoError(t, err)
 		for bit := range len(orig) * 8 {
 			buf := append([]byte(nil), orig...)
 			buf[bit/8] ^= 1 << (bit % 8)
-			_, err := Decode(buf, DefaultLimits())
+			_, err := Decode(buf)
 			require.ErrorIs(t, err, ErrCorrupt, "type %d: flipped bit %d went undetected", rec.Type, bit)
 		}
 	}
@@ -114,7 +115,8 @@ func TestDecode_DetectsEverySingleBitFlip(t *testing.T) {
 
 func TestEncode_RejectsInvalidRecords(t *testing.T) {
 	t.Parallel()
-	lim := Limits{MaxKeySize: 4, MaxValueSize: 8}
+	// violFieldOverflow (a length over 4 GiB) is not tabled: it would need a
+	// 4 GiB buffer.
 	tests := []struct {
 		name string
 		rec  Record
@@ -122,8 +124,6 @@ func TestEncode_RejectsInvalidRecords(t *testing.T) {
 	}{
 		{"nil key", Record{Type: TypePut}, violEmptyKey},
 		{"empty key", Record{Type: TypePut, Key: []byte{}, Value: []byte("v")}, violEmptyKey},
-		{"oversized key", Record{Type: TypePut, Key: []byte("12345")}, violKeyTooLarge},
-		{"oversized value", Record{Type: TypePut, Key: []byte("k"), Value: []byte("123456789")}, violValueTooLarge},
 		{"tombstone with value", Record{Type: TypeDelete, Key: []byte("k"), Value: []byte("v")}, violTombstoneValue},
 		{"type zero", Record{Type: 0, Key: []byte("k")}, violUnknownType},
 		{"type three", Record{Type: 3, Key: []byte("k")}, violUnknownType},
@@ -131,7 +131,7 @@ func TestEncode_RejectsInvalidRecords(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			buf, err := Encode(tc.rec, lim)
+			buf, err := Encode(tc.rec)
 			requireRule(t, err, ErrInvalidRecord, tc.rule)
 			assert.NotErrorIs(t, err, ErrCorrupt)
 			assert.Nil(t, buf)
@@ -141,8 +141,7 @@ func TestEncode_RejectsInvalidRecords(t *testing.T) {
 
 func TestDecode_RejectsCorruptRecords(t *testing.T) {
 	t.Parallel()
-	lim := Limits{MaxKeySize: 4, MaxValueSize: 8}
-	good, err := Encode(Record{Type: TypePut, Key: []byte("k"), Value: []byte("v")}, lim)
+	good, err := Encode(Record{Type: TypePut, Key: []byte("k"), Value: []byte("v")})
 	require.NoError(t, err)
 	badCRC := append([]byte(nil), good...)
 	badCRC[0] ^= 0xff
@@ -157,10 +156,10 @@ func TestDecode_RejectsCorruptRecords(t *testing.T) {
 		{"type zero", rawFrame(0, 1, 0, []byte("k"), true), violUnknownType},
 		{"type 0xff", rawFrame(0xff, 1, 0, []byte("k"), true), violUnknownType},
 		{"empty key", rawFrame(1, 0, 1, []byte("v"), true), violEmptyKey},
-		{"oversized key", rawFrame(1, 5, 0, []byte("12345"), true), violKeyTooLarge},
-		{"oversized value", rawFrame(1, 1, 9, []byte("k123456789"), true), violValueTooLarge},
-		{"key size 4 GiB", rawFrame(1, math.MaxUint32, 0, nil, false), violKeyTooLarge},
-		{"value size 4 GiB", rawFrame(1, 1, math.MaxUint32, []byte("k"), false), violValueTooLarge},
+		// No size limit on read (DD 2.2.1): a huge length fails only because
+		// the buffer cannot hold it.
+		{"key size 4 GiB", rawFrame(1, math.MaxUint32, 0, nil, false), violShortPayload},
+		{"value size 4 GiB", rawFrame(1, 1, math.MaxUint32, []byte("k"), false), violShortPayload},
 		{"tombstone with value", rawFrame(2, 1, 1, []byte("kv"), true), violTombstoneValue},
 		{"payload cut short", good[:len(good)-1], violShortPayload},
 		{"header only", good[:HeaderSize], violShortPayload},
@@ -170,32 +169,32 @@ func TestDecode_RejectsCorruptRecords(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rec, err := Decode(tc.buf, lim)
+			rec, err := Decode(tc.buf)
 			requireRule(t, err, ErrCorrupt, tc.rule)
 			assert.Equal(t, Record{}, rec)
 		})
 	}
 }
 
-// Each case breaks several rules; the earliest (header → type → limits →
-// payload → CRC) must be reported.
+// Each case breaks several rules; the earliest (header → type → empty key →
+// tombstone value → payload → CRC) must be reported.
 func TestDecode_ValidationOrder(t *testing.T) {
 	t.Parallel()
-	lim := Limits{MaxKeySize: 4, MaxValueSize: 8}
 	tests := []struct {
 		name string
 		buf  []byte
 		rule violation
 	}{
 		{"short header before everything", []byte{0xff, 0xff, 0xff}, violShortHeader},
-		{"type before limits, length and crc", rawFrame(9, math.MaxUint32, math.MaxUint32, nil, false), violUnknownType},
-		{"limits before length and crc", rawFrame(1, 1, math.MaxUint32, []byte("k"), false), violValueTooLarge},
+		{"type before key, length and crc", rawFrame(9, 0, math.MaxUint32, nil, false), violUnknownType},
+		{"empty key before length and crc", rawFrame(1, 0, math.MaxUint32, nil, false), violEmptyKey},
+		{"tombstone value before length and crc", rawFrame(2, 1, math.MaxUint32, []byte("k"), false), violTombstoneValue},
 		{"length before crc", rawFrame(1, 2, 2, []byte("k"), false), violShortPayload},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := Decode(tc.buf, lim)
+			_, err := Decode(tc.buf)
 			requireRule(t, err, ErrCorrupt, tc.rule)
 		})
 	}
@@ -203,10 +202,10 @@ func TestDecode_ValidationOrder(t *testing.T) {
 
 func TestDecodeHeader_ValidatesWithoutPayload(t *testing.T) {
 	t.Parallel()
-	buf, err := Encode(samplePut, DefaultLimits())
+	buf, err := Encode(samplePut)
 	require.NoError(t, err)
 
-	h, err := DecodeHeader(buf[:HeaderSize], DefaultLimits())
+	h, err := DecodeHeader(buf[:HeaderSize])
 	require.NoError(t, err)
 	assert.Equal(t, Header{
 		CRC:       binary.LittleEndian.Uint32(buf),
@@ -217,24 +216,14 @@ func TestDecodeHeader_ValidatesWithoutPayload(t *testing.T) {
 	}, h)
 	assert.Equal(t, int64(len(buf)), h.RecordSize())
 
-	_, err = DecodeHeader(rawFrame(1, 1, math.MaxUint32, nil, false), DefaultLimits())
-	requireRule(t, err, ErrCorrupt, violValueTooLarge)
-}
-
-func TestLimits_ZeroFieldsMeanDefaults(t *testing.T) {
-	t.Parallel()
-	assert.Equal(t, DefaultLimits(), Limits{}.withDefaults())
-	assert.Equal(t, Limits{MaxKeySize: 3, MaxValueSize: DefaultMaxValueSize}, Limits{MaxKeySize: 3}.withDefaults())
-	assert.Equal(t, int64(HeaderSize)+int64(DefaultMaxKeySize)+int64(DefaultMaxValueSize), Limits{}.MaxRecordSize())
-
-	key := []byte(strings.Repeat("k", int(DefaultMaxKeySize)))
-	buf, err := Encode(Record{Type: TypePut, Key: key}, Limits{})
+	// A header checks structure only (DD 2.2.1): a 4 GiB length is legal
+	// here, and the caller checks it against the file before reading.
+	h, err = DecodeHeader(rawFrame(1, 1, math.MaxUint32, nil, false))
 	require.NoError(t, err)
-	_, err = Decode(buf, Limits{})
-	require.NoError(t, err)
+	assert.Equal(t, uint32(math.MaxUint32), h.ValueSize)
 
-	_, err = Decode(buf, Limits{MaxKeySize: DefaultMaxKeySize - 1})
-	requireRule(t, err, ErrCorrupt, violKeyTooLarge)
+	_, err = DecodeHeader(rawFrame(2, 1, 1, nil, false))
+	requireRule(t, err, ErrCorrupt, violTombstoneValue)
 }
 
 func TestRecord_GeometryHelpers(t *testing.T) {
@@ -247,7 +236,7 @@ func TestRecord_GeometryHelpers(t *testing.T) {
 	assert.Equal(t, int64(125), ValueOffset(100, 4))
 	assert.Equal(t, int64(100), RecordOffset(125, 4))
 
-	buf, err := Encode(samplePut, DefaultLimits())
+	buf, err := Encode(samplePut)
 	require.NoError(t, err)
 	const at = int64(4096)
 	vo := ValueOffset(at, len(samplePut.Key))
@@ -257,9 +246,9 @@ func TestRecord_GeometryHelpers(t *testing.T) {
 
 func TestDecode_AliasesInputWithCappedSlices(t *testing.T) {
 	t.Parallel()
-	buf, err := Encode(samplePut, DefaultLimits())
+	buf, err := Encode(samplePut)
 	require.NoError(t, err)
-	rec, err := Decode(buf, DefaultLimits())
+	rec, err := Decode(buf)
 	require.NoError(t, err)
 
 	assert.Same(t, &buf[HeaderSize], &rec.Key[0])
@@ -273,10 +262,10 @@ func TestDecode_AliasesInputWithCappedSlices(t *testing.T) {
 
 // Not parallel: heapBytes measures process-wide allocation.
 func TestDecode_DoesNotAllocateFromClaimedLengths(t *testing.T) {
-	valid, err := Encode(samplePut, DefaultLimits())
+	valid, err := Encode(samplePut)
 	require.NoError(t, err)
 	huge := rawFrame(1, math.MaxUint32, math.MaxUint32, nil, false)
-	short := rawFrame(1, 4, uint32(DefaultMaxValueSize), []byte("user"), false)
+	short := rawFrame(1, 4, 1<<20, []byte("user"), false)
 
 	const runs = 100
 	tests := []struct {
@@ -292,7 +281,7 @@ func TestDecode_DoesNotAllocateFromClaimedLengths(t *testing.T) {
 		failures := 0
 		perOp := heapBytes(func() {
 			for range runs {
-				if _, err := Decode(tc.buf, DefaultLimits()); err != nil {
+				if _, err := Decode(tc.buf); err != nil {
 					failures++
 				}
 			}
@@ -328,11 +317,11 @@ func TestRecord_GoldenV1(t *testing.T) {
 			t.Parallel()
 			golden := readGolden(t, file)
 
-			enc, err := Encode(rec, DefaultLimits())
+			enc, err := Encode(rec)
 			require.NoError(t, err)
 			assert.Equal(t, golden, enc, "Encode no longer produces format v1 bytes")
 
-			dec, err := Decode(golden, DefaultLimits())
+			dec, err := Decode(golden)
 			require.NoError(t, err)
 			assert.Equal(t, rec.Timestamp, dec.Timestamp)
 			assert.Equal(t, rec.Type, dec.Type)

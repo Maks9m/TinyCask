@@ -3,22 +3,21 @@ package storage
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"strconv"
 )
 
-// Record format v1 (ARCHITECTURE §3.1), frozen:
+// Record format v1 (DD 2.2.1), frozen:
 //
 //	| CRC32 4B | Timestamp 8B | Type 1B | KeySize 4B | ValSize 4B | Key | Value |
 //
 // Integers are little-endian. The CRC (IEEE) covers every byte after itself.
+// The format has no size limits: those are write policy, checked only by the
+// engine's Put (DD 2.8.2), so a reader never rejects an old record for its
+// size.
 const (
 	// HeaderSize is the fixed header length in bytes.
 	HeaderSize = 21
-
-	// DefaultMaxKeySize is the default key limit (1 KiB).
-	DefaultMaxKeySize uint32 = 1 << 10
-	// DefaultMaxValueSize is the default value limit (1 MiB).
-	DefaultMaxValueSize uint32 = 1 << 20
 
 	// MinKeySize is the shortest valid key; empty keys are invalid.
 	MinKeySize = 1
@@ -50,47 +49,15 @@ const (
 // Valid reports whether t is a known v1 type.
 func (t RecordType) Valid() bool { return t == TypePut || t == TypeDelete }
 
-// Limits bounds key and value sizes, checked on encode and before trusting any
-// length on decode (invariant 10). Zero means the default.
-type Limits struct {
-	MaxKeySize   uint32
-	MaxValueSize uint32
-}
-
-// DefaultLimits returns key 1–1024 B, value 0–1 MiB (ARCHITECTURE §3.1).
-func DefaultLimits() Limits {
-	return Limits{MaxKeySize: DefaultMaxKeySize, MaxValueSize: DefaultMaxValueSize}
-}
-
-func (l Limits) withDefaults() Limits {
-	if l.MaxKeySize == 0 {
-		l.MaxKeySize = DefaultMaxKeySize
-	}
-	if l.MaxValueSize == 0 {
-		l.MaxValueSize = DefaultMaxValueSize
-	}
-	return l
-}
-
-// MaxRecordSize is the largest frame allowed, header included.
-func (l Limits) MaxRecordSize() int64 {
-	l = l.withDefaults()
-	return frameSize(int64(l.MaxKeySize), int64(l.MaxValueSize))
-}
-
-// check applies the rules shared by Encode and Decode: type, then limits.
-// Empty violation means OK.
-func (l Limits) check(t RecordType, keySize, valueSize uint64) (violation, string) {
+// checkStructure applies the format rules a header alone can break (DD 2.2.1
+// rules 1–3), shared by Encode and Decode. Empty violation means OK.
+func checkStructure(t RecordType, keySize, valueSize uint64) (violation, string) {
 	u := func(n uint64) string { return strconv.FormatUint(n, 10) }
 	switch {
 	case !t.Valid():
 		return violUnknownType, "type " + u(uint64(t))
 	case keySize < MinKeySize:
 		return violEmptyKey, "key size 0"
-	case keySize > uint64(l.MaxKeySize):
-		return violKeyTooLarge, "key size " + u(keySize) + " > " + u(uint64(l.MaxKeySize))
-	case valueSize > uint64(l.MaxValueSize):
-		return violValueTooLarge, "value size " + u(valueSize) + " > " + u(uint64(l.MaxValueSize))
 	case t == TypeDelete && valueSize != 0:
 		return violTombstoneValue, "value size " + u(valueSize)
 	}
@@ -105,7 +72,8 @@ type Record struct {
 	Value     []byte // empty for tombstones
 }
 
-// Header is a decoded, validated record header.
+// Header is a decoded record header that passed the structure rules. Its
+// lengths are not yet checked against any file.
 type Header struct {
 	CRC       uint32
 	Timestamp uint64
@@ -139,16 +107,19 @@ func frameSize(keyLen, valueSize int64) int64 {
 	return HeaderSize + keyLen + valueSize
 }
 
-// Encode validates r and returns its whole frame in one buffer, so it can be
-// written with one Write. Violations return ErrInvalidRecord.
-func Encode(r Record, lim Limits) ([]byte, error) {
-	lim = lim.withDefaults()
+// Encode checks r against the format rules only (DD 2.2.1) and returns its
+// whole frame in one buffer, so it can be written with one Write. Violations
+// return ErrInvalidRecord. Size limits are the caller's policy.
+func Encode(r Record) ([]byte, error) {
 	keySize, valueSize := uint64(len(r.Key)), uint64(len(r.Value))
-	if rule, detail := lim.check(r.Type, keySize, valueSize); rule != "" {
+	if rule, detail := checkStructure(r.Type, keySize, valueSize); rule != "" {
 		return nil, invalid(rule, "%s", detail)
 	}
+	if keySize > math.MaxUint32 || valueSize > math.MaxUint32 {
+		return nil, invalid(violFieldOverflow, "key size %d, value size %d", keySize, valueSize)
+	}
 
-	// The uint32 casts are safe: check bounded both sizes.
+	// The uint32 casts are safe: both sizes were just bounded.
 	buf := make([]byte, RecordSize(len(r.Key), uint32(valueSize)))
 	binary.LittleEndian.PutUint64(buf[offTimestamp:], r.Timestamp)
 	buf[offType] = byte(r.Type)
@@ -160,10 +131,11 @@ func Encode(r Record, lim Limits) ([]byte, error) {
 	return buf, nil
 }
 
-// DecodeHeader validates the first HeaderSize bytes (length, type, limits).
-// It never reads past the header, so callers can size the payload read from
-// it safely. Failures wrap ErrCorrupt.
-func DecodeHeader(buf []byte, lim Limits) (Header, error) {
+// DecodeHeader checks the first HeaderSize bytes against the structure rules
+// (length, type, empty key, tombstone value) and never reads past them. The
+// caller must check the lengths against the bytes in the file before sizing
+// a read from them (DD 2.2.1). Failures wrap ErrCorrupt.
+func DecodeHeader(buf []byte) (Header, error) {
 	if len(buf) < HeaderSize {
 		return Header{}, corrupt(violShortHeader, "have %d of %d bytes", len(buf), HeaderSize)
 	}
@@ -174,19 +146,19 @@ func DecodeHeader(buf []byte, lim Limits) (Header, error) {
 		KeySize:   binary.LittleEndian.Uint32(buf[offKeySize:]),
 		ValueSize: binary.LittleEndian.Uint32(buf[offValueSize:]),
 	}
-	if rule, detail := lim.withDefaults().check(h.Type, uint64(h.KeySize), uint64(h.ValueSize)); rule != "" {
+	if rule, detail := checkStructure(h.Type, uint64(h.KeySize), uint64(h.ValueSize)); rule != "" {
 		return Header{}, corrupt(rule, "%s", detail)
 	}
 	return h, nil
 }
 
-// Decode validates buf as exactly one record (header → type → limits →
-// payload length → CRC). Failures wrap ErrCorrupt.
+// Decode validates buf as exactly one record (header → type → empty key →
+// tombstone value → payload length → CRC). Failures wrap ErrCorrupt.
 //
 // No allocation: Key and Value alias buf, capped so appending to one can't
 // overwrite the other. Copy them before reusing buf.
-func Decode(buf []byte, lim Limits) (Record, error) {
-	h, err := DecodeHeader(buf, lim)
+func Decode(buf []byte) (Record, error) {
+	h, err := DecodeHeader(buf)
 	if err != nil {
 		return Record{}, err
 	}

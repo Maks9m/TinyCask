@@ -9,17 +9,15 @@ import (
 // DefaultScanChunkSize is the default ReadAt size; one read covers many records.
 const DefaultScanChunkSize = 64 << 10
 
-// ScanOptions configures a Scanner. The zero value uses the defaults.
+// ScanOptions configures a Scanner. The zero value uses the defaults. There
+// are no size limits: a scan checks structure and CRC only (DD 2.2.1).
 type ScanOptions struct {
-	// Limits are checked on every header before its lengths are trusted.
-	Limits Limits
 	// ChunkSize is the preferred ReadAt size. A longer record is read in one
 	// ReadAt of its exact length. <= 0 means DefaultScanChunkSize.
 	ChunkSize int
 }
 
 func (o ScanOptions) withDefaults() ScanOptions {
-	o.Limits = o.Limits.withDefaults()
 	if o.ChunkSize <= 0 {
 		o.ChunkSize = DefaultScanChunkSize
 	}
@@ -27,7 +25,7 @@ func (o ScanOptions) withDefaults() ScanOptions {
 }
 
 // ScanError says where and why a scan stopped early. Offset is the end of the
-// last valid record; recovery truncates the highest-ID file to it
+// last valid record: the stop offset recovery hands to ClassifyStop
 // (ARCHITECTURE §5.4).
 //
 // Err wraps ErrCorrupt for bad bytes; anything else is an I/O error and says
@@ -55,14 +53,16 @@ func (e *ScanError) Unwrap() error { return e.Err }
 //	if err := sc.Err(); err != nil { ... }
 //
 // It reads in chunks and holds at most one chunk or record, never the whole
-// file. Headers are validated before their lengths size a read (invariant 10).
+// file. A header's lengths are checked against the bytes left in the file
+// before they size a read (DD 2.2.1).
 // Not safe for concurrent use.
 type Scanner struct {
 	r    io.ReaderAt
 	size int64
 	opts ScanOptions
 
-	// buf is reused; it grows up to max(chunk, largest allowed record).
+	// buf is reused; it grows up to max(chunk, largest record in the file)
+	// and never past the bytes left in the file.
 	buf []byte
 	// win holds file bytes [winOff, winOff+len(win)); it aliases buf.
 	win    []byte
@@ -99,16 +99,17 @@ func (s *Scanner) Next() bool {
 	if err != nil {
 		return s.fail(err)
 	}
-	h, err := DecodeHeader(hdr, s.opts.Limits)
+	h, err := DecodeHeader(hdr)
 	if err != nil {
 		return s.fail(err)
 	}
-	n := h.RecordSize() // safe: header passed the limits
+	// window checks n against the bytes left in the file before it allocates.
+	n := h.RecordSize()
 	frame, err := s.window(s.off, n, violShortPayload)
 	if err != nil {
 		return s.fail(err)
 	}
-	rec, err := Decode(frame, s.opts.Limits)
+	rec, err := Decode(frame)
 	if err != nil {
 		return s.fail(err)
 	}

@@ -2,10 +2,7 @@ package engine
 
 import (
 	"bytes"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"math"
 	"path/filepath"
@@ -22,7 +19,7 @@ import (
 
 func TestReopen_RestoresLatestValuesAcrossSegments(t *testing.T) {
 	fsys := simfs.New()
-	e := openTest(t, fsys, testOptions())
+	e := openTest(t, fsys, testOptions(limits{}))
 	h := newHistory()
 	const keys = 40 // ~9 KiB of 200-byte values: at least three segments
 	for i := range keys {
@@ -40,7 +37,7 @@ func TestReopen_RestoresLatestValuesAcrossSegments(t *testing.T) {
 	require.NoError(t, e.Close())
 	require.GreaterOrEqual(t, len(dataFiles(t, fsys, testDir)), 3)
 
-	e = reopen(t, fsys, testDir, testOptions())
+	e = reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	h.check(t, e)
 	after := e.Stats()
 	assert.Equal(t, before.Keys, after.Keys)
@@ -55,7 +52,7 @@ func TestReopen_RepeatedRestartsNeverAppendToOldFiles(t *testing.T) {
 		before := snapshot(t, fsys, testDir)
 		wantActive := maxDataID(t, fsys, testDir) + 1
 
-		e := reopen(t, fsys, testDir, testOptions())
+		e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 		h.check(t, e)
 		id, size, ok := e.store.Active()
 		require.True(t, ok)
@@ -95,9 +92,9 @@ func TestReopen_NewActiveSegmentIsMaxPlusOne(t *testing.T) {
 			fsys := simfs.New()
 			require.NoError(t, fsys.MkdirAll(testDir))
 			for _, f := range tc.files {
-				writeDataFile(t, fsys, testDir, f.String(), putRec(f.String(), "v"))
+				writeDataFile(t, fsys, testDir, f.String(), false, putRec(f.String(), "v"))
 			}
-			e := reopen(t, fsys, testDir, testOptions())
+			e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 			id, _, ok := e.store.Active()
 			require.True(t, ok)
 			assert.Equal(t, tc.want, id)
@@ -109,9 +106,9 @@ func TestReopen_NewActiveSegmentIsMaxPlusOne(t *testing.T) {
 func TestRecover_FileIDsExhausted(t *testing.T) {
 	fsys := simfs.New()
 	name := storage.SegmentName(math.MaxUint32)
-	writeDataFile(t, fsys, testDir, name)
+	writeDataFile(t, fsys, testDir, name, true)
 
-	_, err := Open(fsys, testDir, testOptions())
+	_, err := Open(fsys, testDir, testOptions(limits{}))
 	require.Error(t, err)
 	requireLockFree(t, fsys, testDir)
 	assert.Equal(t, []string{lockFileName, name}, mustList(t, fsys, testDir))
@@ -119,12 +116,12 @@ func TestRecover_FileIDsExhausted(t *testing.T) {
 
 func TestRecover_DeletesTmpFiles(t *testing.T) {
 	fsys := simfs.New()
-	writeDataFile(t, fsys, testDir, seg(1).String(), putRec("a", "1"))
-	writeDataFile(t, fsys, testDir, tmp(2).String(), putRec("a", "from unfinished compaction"))
+	writeDataFile(t, fsys, testDir, seg(1).String(), false, putRec("a", "1"))
+	writeDataFile(t, fsys, testDir, tmp(2).String(), false, putRec("a", "from unfinished compaction"))
 	appendBytes(t, fsys, testDir, tmp(2).String(), []byte("half a record"))
-	writeDataFile(t, fsys, testDir, tmp(5).String())
+	writeDataFile(t, fsys, testDir, tmp(5).String(), false)
 
-	e := reopen(t, fsys, testDir, testOptions())
+	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assertValue(t, e, "a", "1")
 	assert.Equal(t, []string{lockFileName, seg(1).String(), seg(6).String()}, mustList(t, fsys, testDir))
 }
@@ -132,15 +129,17 @@ func TestRecover_DeletesTmpFiles(t *testing.T) {
 func TestRecover_SupersedeRule(t *testing.T) {
 	fsys := simfs.New()
 	// Hand-built: two compaction outputs, older and newer segments around them.
-	writeDataFile(t, fsys, testDir, seg(1).String(), putRec("a", "a1"), putRec("old", "o1"), putRec("resurrect", "r1"))
-	writeDataFile(t, fsys, testDir, compact(2).String(), putRec("a", "a2"), putRec("old", "o2"))
-	writeDataFile(t, fsys, testDir, seg(3).String(), putRec("a", "a3"))
-	writeDataFile(t, fsys, testDir, seg(4).String(), delRec("resurrect"), putRec("b", "b4"))
-	writeDataFile(t, fsys, testDir, compact(5).String(), putRec("a", "a5"), putRec("b", "b4"))
-	writeDataFile(t, fsys, testDir, seg(6).String(), putRec("keep", "k6"), delRec("b"))
-	writeDataFile(t, fsys, testDir, seg(7).String(), putRec("a", "a7"))
+	writeDataFile(t, fsys, testDir, seg(1).String(), true, putRec("a", "a1"), putRec("old", "o1"), putRec("resurrect", "r1"))
+	writeDataFile(t, fsys, testDir, compact(2).String(), true, putRec("a", "a2"), putRec("old", "o2"))
+	writeDataFile(t, fsys, testDir, seg(3).String(), true, putRec("a", "a3"))
+	writeDataFile(t, fsys, testDir, seg(4).String(), true, delRec("resurrect"), putRec("b", "b4"))
+	writeDataFile(t, fsys, testDir, compact(5).String(), true, putRec("a", "a5"), putRec("b", "b4"))
+	writeDataFile(t, fsys, testDir, seg(6).String(), true, putRec("keep", "k6"), delRec("b"))
+	// The newest segment was never synced, as after a crash: recovery must
+	// sync it before Open returns (DD 2.4.5).
+	writeDataFile(t, fsys, testDir, seg(7).String(), false, putRec("a", "a7"))
 
-	e := reopen(t, fsys, testDir, testOptions())
+	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assert.Equal(t, []string{
 		lockFileName, compact(5).String(), seg(6).String(), seg(7).String(), seg(8).String(),
 	}, mustList(t, fsys, testDir), "every file below compact_5 must be deleted")
@@ -162,9 +161,9 @@ func TestRecover_TornTailInHighestFileIsTruncated(t *testing.T) {
 			appendBytes(t, fsys, testDir, last, d.bytes)
 
 			var logs bytes.Buffer
-			opts := testOptions()
+			opts := testOptions(limits{})
 			opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
-			e := reopen(t, fsys, testDir, opts)
+			e := reopen(t, fsys, fsys, testDir, opts)
 
 			h.check(t, e)
 			assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last), "tail must be cut to the last good record")
@@ -180,53 +179,171 @@ func TestRecover_TornTailInHighestFileIsTruncated(t *testing.T) {
 	}
 }
 
-func TestRecover_CorruptRecordInsideHighestFileDropsTheRest(t *testing.T) {
-	fsys := simfs.New()
-	writeDataFile(t, fsys, testDir, seg(1).String(), putRec("a", "old"), putRec("c", "old"))
-	writeDataFile(t, fsys, testDir, seg(2).String(),
-		putRec("a", "new"), putRec("b", "b"), putRec("c", "new"), putRec("d", "d"))
-	badOff := recordSize("a", "new") + recordSize("b", "b")
-	flipByte(t, fsys, testDir, seg(2).String(), badOff+recordSize("c", "new")-1)
+// TestRecover_DamageInsideHighestFileFailsOpen is DD 3.3 scenario 5: damage
+// in the middle of the newest segment, with an intact record after it, is not
+// a torn tail (DD 2.4.4). Open fails with ErrCorrupt naming the file and the
+// offset of c, and changes nothing. Cutting there would lose the
+// acknowledged d (midterm bug H1).
+func TestRecover_DamageInsideHighestFileFailsOpen(t *testing.T) {
+	tests := []struct {
+		name   string
+		damage func(tb testing.TB, fsys vfs.FS, cOff int64)
+	}{
+		{"flipped value byte of c", func(tb testing.TB, fsys vfs.FS, cOff int64) {
+			flipByte(tb, fsys, testDir, seg(2).String(), cOff+recordSize("c", "new")-1)
+		}},
+		{"flipped length field of c", func(tb testing.TB, fsys vfs.FS, cOff int64) {
+			flipByte(tb, fsys, testDir, seg(2).String(), cOff+hdrValSizeOff+3)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := simfs.New()
+			writeDataFile(t, fsys, testDir, seg(1).String(), true, putRec("a", "old"), putRec("c", "old"))
+			writeDataFile(t, fsys, testDir, seg(2).String(), true,
+				putRec("a", "new"), putRec("b", "b"), putRec("c", "new"), putRec("d", "d"))
+			cOff := recordSize("a", "new") + recordSize("b", "b")
+			tc.damage(t, fsys, cOff)
 
-	e := reopen(t, fsys, testDir, testOptions())
-	assert.Equal(t, badOff, fileSize(t, fsys, testDir, seg(2).String()))
-	assertValue(t, e, "a", "new")
-	assertValue(t, e, "b", "b")
-	assertValue(t, e, "c", "old")
-	_, err := e.Get([]byte("d"))
-	require.ErrorIs(t, err, ErrKeyNotFound, "records after the corrupt one are dropped with it")
+			requireOpenCorrupt(t, fsys, seg(2).String(), cOff)
+		})
+	}
 }
 
+// TestRecover_TornTailInCompactFileFailsOpen: a torn tail is cut only in a seg_
+// file. A compact_ file was synced before its rename, so a torn tail there is
+// damage (DD 2.4.4).
+func TestRecover_TornTailInCompactFileFailsOpen(t *testing.T) {
+	fsys := simfs.New()
+	size := writeDataFile(t, fsys, testDir, compact(3).String(), true, putRec("a", "1"))
+	appendBytes(t, fsys, testDir, compact(3).String(), damageByRule(t, "short payload").bytes)
+
+	msg := requireOpenCorrupt(t, fsys, compact(3).String(), size)
+	assert.Contains(t, msg, "torn tail in a compact file")
+}
+
+func TestRecover_MalformedFileNameFailsOpen(t *testing.T) {
+	fsys := simfs.New()
+	writeDataFile(t, fsys, testDir, seg(1).String(), true, putRec("a", "1"))
+	writeDataFile(t, fsys, testDir, "seg_12.data", true, putRec("b", "2"))
+	before := snapshot(t, fsys, testDir)
+
+	_, err := Open(fsys, testDir, testOptions(limits{}))
+	require.ErrorIs(t, err, ErrCorrupt, "DD 2.1: a malformed data-file name means the directory can't be trusted")
+	require.ErrorIs(t, err, storage.ErrBadFileName)
+	assert.Contains(t, err.Error(), "seg_12.data")
+	requireLockFree(t, fsys, testDir)
+	assert.Equal(t, before, snapshot(t, fsys, testDir))
+}
+
+// TestOpen_SyncsParentOfCreatedDirectory (DD 2.4.1): every directory Open
+// creates is made durable by syncing its parent; an existing one is not.
+func TestOpen_SyncsParentOfCreatedDirectory(t *testing.T) {
+	rec := &syncDirRecorder{FS: simfs.New()}
+	e, err := Open(rec, testDir, testOptions(limits{}))
+	require.NoError(t, err)
+	require.NoError(t, e.Close())
+	assert.Equal(t, []string{"/db", "/", testDir}, rec.synced,
+		"parents of /db/data and /db first, then the data directory for the new segment")
+
+	rec.synced = nil
+	e, err = Open(rec, testDir, testOptions(limits{}))
+	require.NoError(t, err)
+	require.NoError(t, e.Close())
+	assert.Equal(t, []string{testDir}, rec.synced, "an existing directory needs no parent sync")
+}
+
+// syncDirRecorder records SyncDir calls in order. Not safe for concurrent use.
+type syncDirRecorder struct {
+	vfs.FS
+	synced []string
+}
+
+func (r *syncDirRecorder) SyncDir(dir string) error {
+	r.synced = append(r.synced, dir)
+	return r.FS.SyncDir(dir)
+}
+
+// requireOpenCorrupt asserts that Open fails with ErrCorrupt for file at
+// offset, through a *storage.ScanError, leaving the directory unchanged and
+// LOCK free. It returns the error message.
+func requireOpenCorrupt(tb testing.TB, fsys vfs.FS, file string, offset int64) string {
+	tb.Helper()
+	before := snapshot(tb, fsys, testDir)
+
+	_, err := Open(fsys, testDir, testOptions(limits{}))
+	require.ErrorIs(tb, err, ErrCorrupt)
+	require.ErrorIs(tb, err, storage.ErrCorrupt)
+	var se *storage.ScanError
+	require.ErrorAs(tb, err, &se)
+	assert.Equal(tb, offset, se.Offset)
+	assert.Contains(tb, err.Error(), file, "the error must name the file")
+	assert.Contains(tb, err.Error(), fmt.Sprintf("offset %d", offset), "the error must name the offset")
+
+	requireLockFree(tb, fsys, testDir)
+	assert.Equal(tb, before, snapshot(tb, fsys, testDir), "a failed Open must leave the directory untouched")
+	return err.Error()
+}
+
+// TestCrash_RestartThenPowerLossKeepsReplayedFile is basic DD 3.3 scenario 4:
+// a Put acknowledged under sync=interval survives a process crash before the
+// tick; recovery must then fsync the replayed file before taking writes
+// (DD 2.4.5, DD 2.7.2), or a later power loss would drop the key even after
+// a clean Close (midterm bug H3).
+func TestCrash_RestartThenPowerLossKeepsReplayedFile(t *testing.T) {
+	fsys := simfs.New()
+	opts := testOptions(limits{}) // sync=interval with a ticker that never fires
+	e, err := Open(fsys, testDir, opts)
+	require.NoError(t, err)
+	require.NoError(t, e.Put([]byte("k"), []byte("acknowledged")))
+
+	fsys.Crash() // process crash before any tick: seg_1 was never synced
+	fsys.Restart()
+	require.Error(t, e.Close(), "every handle died in the crash")
+
+	e = reopen(t, fsys, fsys, testDir, opts)
+	assertValue(t, e, "k", "acknowledged")
+	require.NoError(t, e.Close())
+
+	fsys.Restart(simfs.LoseUnsynced)
+	e = reopen(t, fsys, fsys, testDir, opts)
+	assertValue(t, e, "k", "acknowledged")
+}
+
+// TestRecover_CorruptLowerFileFailsOpen: a torn tail is allowed only in the
+// newest file (DD 2.4.4), so any early stop in an older one fails Open.
 func TestRecover_CorruptLowerFileFailsOpen(t *testing.T) {
 	type corruptCase struct {
 		name string
+		// rule is the violation the error must name ("" to skip the check).
+		rule string
 		// build fills testDir and returns the damaged file and bad offset.
 		build func(tb testing.TB, fsys vfs.FS) (file string, offset int64)
 	}
 	threeFiles := func(tb testing.TB, fsys vfs.FS) int64 {
-		size := writeDataFile(tb, fsys, testDir, seg(1).String(), putRec("a", "aaaa"), putRec("b", "bbbb"))
-		writeDataFile(tb, fsys, testDir, seg(2).String(), putRec("c", "cccc"))
-		writeDataFile(tb, fsys, testDir, tmp(3).String(), putRec("x", "unfinished"))
+		size := writeDataFile(tb, fsys, testDir, seg(1).String(), true, putRec("a", "aaaa"), putRec("b", "bbbb"))
+		writeDataFile(tb, fsys, testDir, seg(2).String(), true, putRec("c", "cccc"))
+		writeDataFile(tb, fsys, testDir, tmp(3).String(), false, putRec("x", "unfinished"))
 		return size
 	}
 	var tests []corruptCase
 	for _, d := range damages(t) {
-		tests = append(tests, corruptCase{"tail of seg_1: " + d.name, func(tb testing.TB, fsys vfs.FS) (string, int64) {
+		tests = append(tests, corruptCase{"tail of seg_1: " + d.name, d.rule, func(tb testing.TB, fsys vfs.FS) (string, int64) {
 			size := threeFiles(tb, fsys)
 			appendBytes(tb, fsys, testDir, seg(1).String(), d.bytes)
 			return seg(1).String(), size
 		}})
 	}
 	tests = append(tests,
-		corruptCase{"first record of seg_1", func(tb testing.TB, fsys vfs.FS) (string, int64) {
+		corruptCase{"first record of seg_1", "checksum mismatch", func(tb testing.TB, fsys vfs.FS) (string, int64) {
 			threeFiles(tb, fsys)
 			flipByte(tb, fsys, testDir, seg(1).String(), recordSize("a", "aaaa")-1)
 			return seg(1).String(), 0
 		}},
-		corruptCase{"torn tail behind an empty newer segment", func(tb testing.TB, fsys vfs.FS) (string, int64) {
-			size := writeDataFile(tb, fsys, testDir, seg(1).String(), putRec("a", "aaaa"))
+		corruptCase{"torn tail behind an empty newer segment", "", func(tb testing.TB, fsys vfs.FS) (string, int64) {
+			size := writeDataFile(tb, fsys, testDir, seg(1).String(), true, putRec("a", "aaaa"))
 			appendBytes(tb, fsys, testDir, seg(1).String(), []byte("torn"))
-			writeDataFile(tb, fsys, testDir, seg(2).String())
+			writeDataFile(tb, fsys, testDir, seg(2).String(), true)
 			return seg(1).String(), size
 		}},
 	)
@@ -234,30 +351,19 @@ func TestRecover_CorruptLowerFileFailsOpen(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
 			file, wantOff := tc.build(t, fsys)
-			before := snapshot(t, fsys, testDir)
-
-			_, err := Open(fsys, testDir, testOptions())
-			require.ErrorIs(t, err, ErrCorrupt)
-			require.ErrorIs(t, err, storage.ErrCorrupt)
-			var se *storage.ScanError
-			require.ErrorAs(t, err, &se)
-			assert.Equal(t, wantOff, se.Offset)
-			assert.Contains(t, err.Error(), file, "the error must name the file")
-			assert.Contains(t, err.Error(), fmt.Sprintf("offset %d", wantOff), "the error must name the offset")
-
-			requireLockFree(t, fsys, testDir)
-			assert.Equal(t, before, snapshot(t, fsys, testDir), "a failed Open must leave the directory untouched")
+			msg := requireOpenCorrupt(t, fsys, file, wantOff)
+			assert.Contains(t, msg, tc.rule, "the error must name the broken rule")
 		})
 	}
 }
 
 func TestRecover_DuplicateFileIDFailsOpen(t *testing.T) {
 	fsys := simfs.New()
-	writeDataFile(t, fsys, testDir, seg(3).String(), putRec("a", "1"))
-	writeDataFile(t, fsys, testDir, compact(3).String(), putRec("a", "2"))
+	writeDataFile(t, fsys, testDir, seg(3).String(), true, putRec("a", "1"))
+	writeDataFile(t, fsys, testDir, compact(3).String(), true, putRec("a", "2"))
 	before := snapshot(t, fsys, testDir)
 
-	_, err := Open(fsys, testDir, testOptions())
+	_, err := Open(fsys, testDir, testOptions(limits{}))
 	require.ErrorIs(t, err, ErrCorrupt)
 	requireLockFree(t, fsys, testDir)
 	assert.Equal(t, before, snapshot(t, fsys, testDir))
@@ -282,11 +388,11 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 			fsys := newFaultFS()
 			h, last, goodSize := buildMultiSegment(t, fsys, testDir)
 			appendBytes(t, fsys, testDir, last, []byte("torn tail bytes"))
-			writeDataFile(t, fsys, testDir, tmp(99).String(), putRec("x", "unfinished"))
+			writeDataFile(t, fsys, testDir, tmp(99).String(), false, putRec("x", "unfinished"))
 			before := snapshot(t, fsys, testDir)
 
 			fsys.arm(tc.op, fault{err: errInjected})
-			_, err := Open(fsys, testDir, testOptions())
+			_, err := Open(fsys, testDir, testOptions(limits{}))
 			require.ErrorIs(t, err, errInjected)
 			require.NotErrorIs(t, err, ErrCorrupt, "an I/O error is not corruption")
 			requireLockFree(t, fsys, testDir)
@@ -295,7 +401,7 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 			}
 
 			// The fault fired once; a clean restart recovers everything.
-			e := reopen(t, fsys, testDir, testOptions())
+			e := reopen(t, fsys, fsys.sim, testDir, testOptions(limits{}))
 			h.check(t, e)
 			assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last))
 			assert.NotContains(t, mustList(t, fsys, testDir), tmp(99).String())
@@ -303,248 +409,106 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 	}
 }
 
+// TestFault_RecoverClassifyReadFails: DD 2.4.4 says a stop is classified by
+// the bytes, so a read error while classifying is no verdict. The scan reads
+// each file once (files are far below the scan chunk); the next ReadAt is the
+// classifier's search past the torn tail in the newest segment. Open must
+// fail with the I/O error, not ErrCorrupt, change nothing, and the next Open
+// must cut the tail (DD 2.4.5).
+func TestFault_RecoverClassifyReadFails(t *testing.T) {
+	fsys := newFaultFS()
+	h, last, goodSize := buildMultiSegment(t, fsys, testDir)
+	// Longer than a header, or the classifier has nothing to read.
+	appendBytes(t, fsys, testDir, last, []byte(strings.Repeat("t", 3*storage.HeaderSize)))
+	before := snapshot(t, fsys, testDir)
+
+	fsys.arm(opRead, fault{err: errInjected, after: len(dataFiles(t, fsys, testDir))})
+	_, err := Open(fsys, testDir, testOptions(limits{}))
+	require.ErrorIs(t, err, errInjected)
+	require.NotErrorIs(t, err, ErrCorrupt, "an I/O error is not corruption")
+	requireLockFree(t, fsys, testDir)
+	assert.Equal(t, before, snapshot(t, fsys, testDir), "nothing changes before every file is classified")
+
+	e := reopen(t, fsys, fsys.sim, testDir, testOptions(limits{}))
+	h.check(t, e)
+	assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last), "the torn tail is cut by the next Open")
+}
+
+// TestReopen_LoweredLimits is DD 3.3 scenario 6, first half: data written
+// under the default limits, reopened with a 1000-byte value limit and a
+// 16-byte key limit. Limits are write policy (DD 2.8.2): nothing already on
+// disk is dropped or refused, and only new Puts see the new limits.
+func TestReopen_LoweredLimits(t *testing.T) {
+	fsys := simfs.New()
+	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
+	h := newHistory()
+	longKey := strings.Repeat("k", 100)
+	for _, n := range []int{999, 1000, 1001, 2000} {
+		h.put(t, e, fmt.Sprintf("value-%d", n), strings.Repeat("v", n))
+	}
+	h.put(t, e, longKey, "a key over the new limit")
+	for i := range 5 {
+		h.put(t, e, numKey(i), "small record after the large ones")
+	}
+	require.NoError(t, e.Close())
+
+	lowered := limits{key: 16, value: 1000}
+	e = reopen(t, fsys, fsys, testDir, testOptions(lowered))
+	h.check(t, e)
+
+	require.ErrorIs(t, e.Put([]byte("new"), []byte(strings.Repeat("v", 1001))), ErrValueTooLarge)
+	require.ErrorIs(t, e.Put([]byte(longKey), []byte("v")), ErrKeyTooLarge)
+	h.put(t, e, "new", strings.Repeat("v", 1000))
+	h.del(t, e, "value-2000")
+	h.del(t, e, longKey)
+	h.check(t, e)
+	require.NoError(t, e.Close())
+
+	h.check(t, reopen(t, fsys, fsys, testDir, testOptions(lowered)))
+}
+
+// TestReopen_RaisedLimits is DD 3.3 scenario 6, second half: a 1.5 MiB value
+// written under a 2 MiB limit stays readable after a reopen with the default
+// 1 MiB limit, which then refuses new values above 1 MiB.
+func TestReopen_RaisedLimits(t *testing.T) {
+	const big = 3 << 19 // 1.5 MiB
+	fsys := simfs.New()
+	e := reopen(t, fsys, fsys, testDir, testOptions(limits{value: 2 << 20}))
+	h := newHistory()
+	h.put(t, e, "under-default", strings.Repeat("u", 1<<20))
+	h.put(t, e, "big", strings.Repeat("b", big))
+	for i := range 5 {
+		h.put(t, e, numKey(i), "small record after the big one")
+	}
+	require.NoError(t, e.Close())
+
+	e = reopen(t, fsys, fsys, testDir, testOptions(limits{}))
+	h.check(t, e)
+
+	require.ErrorIs(t, e.Put([]byte("big2"), []byte(strings.Repeat("b", big))), ErrValueTooLarge)
+	require.ErrorIs(t, e.Put([]byte("big2"), []byte(strings.Repeat("b", 1<<20+1))), ErrValueTooLarge)
+	h.put(t, e, "at-default", strings.Repeat("a", 1<<20))
+	h.del(t, e, "big")
+	h.check(t, e)
+	require.NoError(t, e.Close())
+
+	h.check(t, reopen(t, fsys, fsys, testDir, testOptions(limits{})))
+}
+
 func TestReopen_OnOSFS(t *testing.T) {
 	fsys := vfs.OSFS{}
 	dir := filepath.Join(t.TempDir(), "data")
 	h, last, goodSize := buildMultiSegment(t, fsys, dir)
-	appendBytes(t, fsys, dir, last, damages(t)[2].bytes)
-	writeDataFile(t, fsys, dir, tmp(99).String())
+	appendBytes(t, fsys, dir, last, damageByRule(t, "checksum mismatch").bytes)
+	writeDataFile(t, fsys, dir, tmp(99).String(), false)
 
-	e := reopen(t, fsys, dir, testOptions())
+	e := reopen(t, fsys, nil, dir, testOptions(limits{}))
 	h.check(t, e)
 	assert.Equal(t, goodSize, fileSize(t, fsys, dir, last))
 	require.NoError(t, e.Put([]byte("after"), []byte("restart")))
 	require.NoError(t, e.Close())
 
-	e = reopen(t, fsys, dir, testOptions())
+	e = reopen(t, fsys, nil, dir, testOptions(limits{}))
 	h.put(t, e, "after", "restart")
 	h.check(t, e)
-}
-
-// --- helpers ---
-
-// Header field offsets from ARCHITECTURE §3.1, for building damaged records.
-const (
-	hdrTypeOff    = 4 + 8 // after CRC32 and Timestamp
-	hdrKeySizeOff = hdrTypeOff + 1
-	hdrValSizeOff = hdrKeySizeOff + 4
-	badRecordType = 9
-)
-
-// damage is a cut or corrupt record to append after valid data.
-type damage struct {
-	name  string
-	bytes []byte
-}
-
-// damages covers every decode failure ARCHITECTURE §5.4 step 4 lists.
-func damages(tb testing.TB) []damage {
-	tb.Helper()
-	frame := encodeRecs(tb, putRec("torn", "value"))
-	edit := func(f func(b []byte)) []byte {
-		b := bytes.Clone(frame)
-		f(b)
-		return b
-	}
-	return []damage{
-		{"short header", frame[:storage.HeaderSize-1]},
-		{"short payload", frame[:len(frame)-1]},
-		{"checksum mismatch", edit(func(b []byte) { b[len(b)-1] ^= 0xff })},
-		{"unknown type", edit(func(b []byte) { b[hdrTypeOff] = badRecordType })},
-		{"key size over limit", edit(func(b []byte) {
-			binary.LittleEndian.PutUint32(b[hdrKeySizeOff:], storage.DefaultMaxKeySize+1)
-		})},
-		{"value size over limit", edit(func(b []byte) {
-			binary.LittleEndian.PutUint32(b[hdrValSizeOff:], storage.DefaultMaxValueSize+1)
-		})},
-	}
-}
-
-// history drives an engine and remembers what every key must hold.
-type history struct {
-	live map[string]string
-	gone map[string]bool
-}
-
-func newHistory() *history {
-	return &history{live: make(map[string]string), gone: make(map[string]bool)}
-}
-
-func (h *history) put(tb testing.TB, e *Engine, key, value string) {
-	tb.Helper()
-	require.NoError(tb, e.Put([]byte(key), []byte(value)))
-	h.live[key] = value
-	delete(h.gone, key)
-}
-
-func (h *history) del(tb testing.TB, e *Engine, key string) {
-	tb.Helper()
-	require.NoError(tb, e.Delete([]byte(key)))
-	delete(h.live, key)
-	h.gone[key] = true
-}
-
-// check asserts e returns every live value and none of the deleted keys.
-func (h *history) check(tb testing.TB, e *Engine) {
-	tb.Helper()
-	for k, v := range h.live {
-		assertValue(tb, e, k, v)
-	}
-	for k := range h.gone {
-		_, err := e.Get([]byte(k))
-		assert.ErrorIs(tb, err, ErrKeyNotFound, k)
-	}
-	assert.Equal(tb, len(h.live), e.Stats().Keys)
-}
-
-// reopen opens an engine on dir, closes it at test end and checks invariants.
-func reopen(tb testing.TB, fsys vfs.FS, dir string, opts Options) *Engine {
-	tb.Helper()
-	e, err := Open(fsys, dir, opts)
-	require.NoError(tb, err)
-	tb.Cleanup(func() { require.NoError(tb, e.Close()) })
-	checkInvariants(tb, fsys, dir, e)
-	return e
-}
-
-// buildMultiSegment writes keys across several segments through the engine,
-// closes it, and returns the history, the highest file and its size.
-func buildMultiSegment(tb testing.TB, fsys vfs.FS, dir string) (h *history, last string, size int64) {
-	tb.Helper()
-	e, err := Open(fsys, dir, testOptions())
-	require.NoError(tb, err)
-	h = newHistory()
-	for i := range 30 {
-		h.put(tb, e, numKey(i), strings.Repeat("x", 200))
-	}
-	h.put(tb, e, numKey(0), "overwritten")
-	h.del(tb, e, numKey(1))
-	require.NoError(tb, e.Close())
-
-	files := dataFiles(tb, fsys, dir)
-	require.GreaterOrEqual(tb, len(files), 2)
-	last = files[len(files)-1]
-	return h, last, fileSize(tb, fsys, dir, last)
-}
-
-// liveBytes is the record size of every live key: what liveBytes must be.
-func (h *history) liveBytes() int64 {
-	var total int64
-	for k, v := range h.live {
-		total += recordSize(k, v)
-	}
-	return total
-}
-
-func numKey(i int) string { return fmt.Sprintf("key-%02d", i) }
-
-func seg(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindSegment, ID: id} }
-
-func compact(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindCompact, ID: id} }
-
-func tmp(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindCompactTmp, ID: id} }
-
-func putRec(key, value string) storage.Record {
-	return storage.Record{
-		Timestamp: uint64(testClock().UnixNano()), Type: storage.TypePut, Key: []byte(key), Value: []byte(value),
-	}
-}
-
-func delRec(key string) storage.Record {
-	return storage.Record{Timestamp: uint64(testClock().UnixNano()), Type: storage.TypeDelete, Key: []byte(key)}
-}
-
-func encodeRecs(tb testing.TB, recs ...storage.Record) []byte {
-	tb.Helper()
-	var out []byte
-	for _, r := range recs {
-		frame, err := storage.Encode(r, storage.DefaultLimits())
-		require.NoError(tb, err)
-		out = append(out, frame...)
-	}
-	return out
-}
-
-// writeDataFile creates dir/base holding recs, synced, and returns its size.
-func writeDataFile(tb testing.TB, fsys vfs.FS, dir, base string, recs ...storage.Record) int64 {
-	tb.Helper()
-	require.NoError(tb, fsys.MkdirAll(dir))
-	f, err := fsys.Create(filepath.Join(dir, base))
-	require.NoError(tb, err)
-	data := encodeRecs(tb, recs...)
-	if len(data) > 0 {
-		_, err = f.Write(data)
-		require.NoError(tb, err)
-	}
-	require.NoError(tb, f.Sync())
-	require.NoError(tb, f.Close())
-	return int64(len(data))
-}
-
-// appendBytes appends raw bytes to an existing file.
-func appendBytes(tb testing.TB, fsys vfs.FS, dir, base string, data []byte) {
-	tb.Helper()
-	f, err := fsys.Open(filepath.Join(dir, base))
-	require.NoError(tb, err)
-	_, err = f.Write(data)
-	require.NoError(tb, err)
-	require.NoError(tb, f.Close())
-}
-
-// flipByte inverts one byte in place. Write always appends, so the file is
-// read, cut to zero and rewritten.
-func flipByte(tb testing.TB, fsys vfs.FS, dir, base string, off int64) {
-	tb.Helper()
-	data := []byte(snapshot(tb, fsys, dir)[base])
-	require.Less(tb, off, int64(len(data)))
-	data[off] ^= 0xff
-	f, err := fsys.Open(filepath.Join(dir, base))
-	require.NoError(tb, err)
-	require.NoError(tb, f.Truncate(0))
-	_, err = f.Write(data)
-	require.NoError(tb, err)
-	require.NoError(tb, f.Close())
-}
-
-// snapshot returns every file in dir but LOCK with its contents ({} if dir
-// is missing).
-func snapshot(tb testing.TB, fsys vfs.FS, dir string) map[string]string {
-	tb.Helper()
-	out := make(map[string]string)
-	names, err := fsys.List(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return out
-	}
-	require.NoError(tb, err)
-	for _, base := range names {
-		if base == lockFileName {
-			continue // created by Lock itself, before recovery reads anything
-		}
-		f, err := fsys.Open(filepath.Join(dir, base))
-		require.NoError(tb, err)
-		size, err := f.Size()
-		require.NoError(tb, err)
-		buf := make([]byte, size)
-		if size > 0 {
-			_, err = f.ReadAt(buf, 0)
-			require.NoError(tb, err)
-		}
-		require.NoError(tb, f.Close())
-		out[base] = string(buf)
-	}
-	return out
-}
-
-// maxDataID returns the highest data-file ID in dir, or 0 if there is none.
-func maxDataID(tb testing.TB, fsys vfs.FS, dir string) uint32 {
-	tb.Helper()
-	var maxID uint32
-	for base := range snapshot(tb, fsys, dir) {
-		name, ok, err := storage.ParseFileName(base)
-		require.NoError(tb, err)
-		if ok {
-			maxID = max(maxID, name.ID)
-		}
-	}
-	return maxID
 }

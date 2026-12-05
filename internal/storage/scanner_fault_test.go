@@ -11,11 +11,11 @@ import (
 // writeSegment writes recs to seg_1.data via a Store and returns offsets and size.
 func writeSegment(tb testing.TB, ffs *faultFS, dir string, recs []Record) ([]int64, int64) {
 	tb.Helper()
-	s := NewStore(ffs, dir, StoreOptions{Limits: testLimits})
+	s := NewStore(ffs, dir)
 	require.NoError(tb, s.CreateActive(1))
 	var offs []int64
 	for _, r := range recs {
-		frame, err := Encode(r, testLimits)
+		frame, err := Encode(r)
 		require.NoError(tb, err)
 		offs = append(offs, appendFrame(tb, s, frame, 1))
 	}
@@ -44,7 +44,7 @@ func TestFault_Scanner_ReadError(t *testing.T) {
 
 			// The first read (record 0's header) fails. Even a full header
 			// isn't trusted, since the error wasn't io.EOF.
-			sc := NewScanner(f, size, ScanOptions{Limits: testLimits, ChunkSize: HeaderSize})
+			sc := NewScanner(f, size, ScanOptions{ChunkSize: HeaderSize})
 			ffs.arm(opRead, fault{err: errInjected, n: partial})
 			got, err := scanAll(t, sc)
 
@@ -73,7 +73,7 @@ func TestFault_Scanner_ReadErrorMidFile(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, f.Close()) })
 
 	// With one-byte chunks every header and every frame is its own read.
-	sc := NewScanner(f, size, ScanOptions{Limits: testLimits, ChunkSize: 1})
+	sc := NewScanner(f, size, ScanOptions{ChunkSize: 1})
 	require.True(t, sc.Next())
 	require.True(t, sc.Next())
 	ffs.arm(opRead, fault{err: errInjected})
