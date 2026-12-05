@@ -48,7 +48,8 @@ func buildCompactable(tb testing.TB, fsys vfs.FS, opts Options) *history {
 }
 
 // requireCompactedLayout checks the directory holds exactly compact_<m>.data
-// and the newer segments (DD 2.5.6), with no .tmp left.
+// and the newer segments (DD 2.5.6), with no .tmp left, and that the only
+// hint is compact_<m>.hint (DD 2.5.4): older hints went with their files.
 func requireCompactedLayout(tb testing.TB, fsys vfs.FS, m uint32, newer ...uint32) {
 	tb.Helper()
 	want := []string{storage.CompactName(m)}
@@ -56,6 +57,8 @@ func requireCompactedLayout(tb testing.TB, fsys vfs.FS, m uint32, newer ...uint3
 		want = append(want, storage.SegmentName(id))
 	}
 	require.Equal(tb, want, dataFiles(tb, fsys, testDir))
+	require.Equal(tb, []string{storage.HintName(m)}, hintFiles(tb, fsys, testDir))
+	require.NotContains(tb, mustList(tb, fsys, testDir), storage.HintTmpName(m))
 }
 
 // TestCompact_MergesEverySealedFile (DD 2.5.1-2.5.6): after a merge the
@@ -195,7 +198,9 @@ func TestCompact_StepOrder(t *testing.T) {
 // directory makes the engine read-only; any other failure leaves it
 // writable with no .tmp left. Either way every key still reads back, and
 // after reopen the state is unchanged. Call numbers count from Compact:
-// the roll does sync 1, create 1 and syncdir 1.
+// the roll does sync 1, create 1 and syncdir 1; the output sync 2, close
+// 1, rename 1, syncdir 2; the hint create 3, sync 3, close 2, rename 2,
+// syncdir 3; the register sync 4; the drop syncdir 4.
 func TestFault_Compact(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -211,9 +216,10 @@ func TestFault_Compact(t *testing.T) {
 		{"close tmp", simfs.OpClose, 1, ErrCorrupt, false},
 		{"rename", simfs.OpRename, 1, ErrCorrupt, false},
 		{"syncdir after rename", simfs.OpSyncDir, 2, ErrReadOnly, true},
-		{"register sync", simfs.OpSync, 3, ErrReadOnly, true},
+		// sync 3 and syncdir 3 are the hint's: TestFault_CompactHint.
+		{"register sync", simfs.OpSync, 4, ErrReadOnly, true},
 		{"remove input", simfs.OpRemove, 1, ErrCorrupt, false},
-		{"syncdir after drop", simfs.OpSyncDir, 3, ErrReadOnly, true},
+		{"syncdir after drop", simfs.OpSyncDir, 4, ErrReadOnly, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

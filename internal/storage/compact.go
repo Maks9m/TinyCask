@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"slices"
 
@@ -185,6 +186,83 @@ func (o *CompactOutput) Abort() error {
 		errs = append(errs, fmt.Errorf("storage: remove %s: %w", o.tmp, err))
 	}
 	return errors.Join(errs...)
+}
+
+// WriteHint writes compact_<id>.hint for the committed output (DD 2.5.4,
+// ARCHITECTURE §5.5 step 4): compact_<id>.hint.tmp gets the whole file in
+// one Write, then Sync, Close, Rename, SyncDir. The hint is synced before
+// the rename so a power loss never leaves a renamed but partial hint
+// (DD 2.7.2).
+//
+// The hint is optional. A failed Sync or SyncDir damages the Store
+// (DD 2.7.3); any other failure removes the .hint.tmp and leaves the Store
+// as it was, so the merge goes on without a hint. Either way the error is
+// returned; Store.Writable tells the two apart.
+func (o *CompactOutput) WriteHint(w *HintWriter) error {
+	if !o.renamed {
+		return fmt.Errorf("storage: hint for %s written before the output was committed", o.final)
+	}
+	if err := o.s.writable(); err != nil {
+		return err
+	}
+	tmp := filepath.Join(o.s.dir, HintTmpName(o.id))
+	f, err := o.s.fsys.Create(tmp)
+	if err != nil {
+		// Create made nothing to clean up.
+		return fmt.Errorf("storage: create %s: %w", tmp, err)
+	}
+	data := w.Finish(o.id, o.size)
+	n, err := f.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		err = fmt.Errorf("storage: write %d bytes to %s (wrote %d): %w", len(data), tmp, n, err)
+		return errors.Join(err, o.s.discardHint(f, tmp))
+	}
+	if err := f.Sync(); err != nil {
+		o.s.damaged.Store(true)
+		err = fmt.Errorf("%w: sync %s: %w", ErrStoreDamaged, tmp, err)
+		return errors.Join(err, o.s.discardHint(f, tmp))
+	}
+	if err := f.Close(); err != nil {
+		err = fmt.Errorf("storage: close %s: %w", tmp, err)
+		return errors.Join(err, o.s.discardHint(nil, tmp))
+	}
+	final := filepath.Join(o.s.dir, HintName(o.id))
+	if err := o.s.fsys.Rename(tmp, final); err != nil {
+		err = fmt.Errorf("storage: rename %s to %s: %w", tmp, final, err)
+		return errors.Join(err, o.s.discardHint(nil, tmp))
+	}
+	return o.s.syncDir()
+}
+
+// discardHint closes f (if not nil) and removes the unfinished hint at tmp.
+// No directory sync: a remove lost in a crash leaves a .hint.tmp that
+// recovery deletes (DD 2.4.2).
+func (s *Store) discardHint(f vfs.File, tmp string) error {
+	var errs []error
+	if f != nil {
+		// The hint is being thrown away, so a failed Close loses nothing.
+		if err := f.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("storage: close %s: %w", tmp, err))
+		}
+	}
+	if err := s.fsys.Remove(tmp); err != nil {
+		errs = append(errs, fmt.Errorf("storage: remove %s: %w", tmp, err))
+	}
+	return errors.Join(errs...)
+}
+
+// removeHint deletes compact_<id>.hint; a missing hint is fine, since a
+// merge may have finished without one (DD 2.5.4). The caller syncs the
+// directory.
+func (s *Store) removeHint(id uint32) error {
+	path := filepath.Join(s.dir, HintName(id))
+	if err := s.fsys.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("storage: remove %s: %w", path, err)
+	}
+	return nil
 }
 
 // usable rejects calls after a failure, Commit or Abort.

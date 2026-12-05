@@ -113,10 +113,13 @@ func checkInvariants(tb testing.TB, fsys vfs.FS, dir string, e *Engine) {
 }
 
 // checkerFiles lists dir's data files in replay order and asserts that
-// recovery left no *.tmp and nothing below the highest compaction output.
+// recovery left no *.tmp, nothing below the highest compaction output, and
+// no hint without its data file (DD 2.4.2). Hint files are not returned:
+// the checker always reads the data files themselves.
 func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 	tb.Helper()
 	var files []storage.FileName
+	var hints []storage.FileName
 	var compactID uint32
 	for _, base := range mustList(tb, fsys, dir) {
 		name, ok, err := storage.ParseFileName(base)
@@ -124,11 +127,19 @@ func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 		if !ok {
 			continue
 		}
-		require.NotEqual(tb, storage.KindCompactTmp, name.Kind, "%s survived recovery", base)
+		require.NotContains(tb, []storage.FileKind{storage.KindCompactTmp, storage.KindHintTmp}, name.Kind,
+			"%s survived recovery", base)
+		if name.Kind == storage.KindHint {
+			hints = append(hints, name)
+			continue
+		}
 		if name.Kind == storage.KindCompact {
 			compactID = max(compactID, name.ID)
 		}
 		files = append(files, name)
+	}
+	for _, h := range hints {
+		require.Contains(tb, files, compact(h.ID), "%s survived recovery without its data file", h)
 	}
 	slices.SortFunc(files, func(a, b storage.FileName) int { return cmp.Compare(a.ID, b.ID) })
 	for i, name := range files {
@@ -208,8 +219,11 @@ func checkRemovedRanges(tb testing.TB, before, after map[string]string) {
 		name, isData := checkerName(tb, base)
 		now, kept := after[base]
 		if !kept {
-			removable := isData && (name.Kind == storage.KindCompactTmp || name.ID < compactID)
-			assert.True(tb, removable, "recovery deleted %s, which is neither *.tmp nor superseded", base)
+			// A hint holds no data, so recovery may drop any hint it does
+			// not trust (DD 2.4.6), as well as *.tmp and superseded files.
+			removable := isData && (name.Kind == storage.KindCompactTmp || name.Kind == storage.KindHintTmp ||
+				name.Kind == storage.KindHint || name.ID < compactID)
+			assert.True(tb, removable, "recovery deleted %s, which is neither *.tmp, a hint nor superseded", base)
 			continue
 		}
 		if !assert.True(tb, strings.HasPrefix(old, now), "recovery rewrote bytes of %s", base) {
@@ -248,7 +262,8 @@ func checkerName(tb testing.TB, base string) (storage.FileName, bool) {
 // Open loses nothing that recovery replayed.
 func checkSynced(tb testing.TB, sim *simfs.SimFS, fsys vfs.FS, dir string) {
 	tb.Helper()
-	for _, base := range dataFiles(tb, fsys, dir) {
+	// Hints too: a hint is synced before its rename (DD 2.7.2).
+	for _, base := range append(dataFiles(tb, fsys, dir), hintFiles(tb, fsys, dir)...) {
 		synced, err := sim.SyncedSize(filepath.Join(dir, base))
 		require.NoError(tb, err)
 		assert.Equal(tb, fileSize(tb, fsys, dir, base), synced, "%s: synced size after Open", base)

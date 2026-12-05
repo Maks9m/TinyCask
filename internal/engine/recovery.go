@@ -16,11 +16,16 @@ import (
 // recoveryPlan is decided from the directory listing alone, before any file
 // is opened or changed.
 type recoveryPlan struct {
-	// remove: every *.tmp and every file superseded by the highest
-	// compact_<M>.data (DD 2.4.2).
+	// remove: every *.tmp, every file superseded by the highest
+	// compact_<M>.data, and every hint whose data file does not survive
+	// planning (DD 2.4.2). A hint rejected while replaying joins it.
 	remove []storage.FileName
-	// replay: the rest, by ascending ID = write order (DD 2.4.3).
+	// replay: the remaining data files, by ascending ID = write order
+	// (DD 2.4.3).
 	replay []storage.FileName
+	// hint is compact_<M>.hint of the surviving compact_<M>.data, or nil.
+	// Only the highest compaction output survives, so there is at most one.
+	hint   *storage.FileName
 	nextID uint32 // new active segment: one above every file seen
 }
 
@@ -52,6 +57,17 @@ func (e *Engine) recover(fsys vfs.FS) error {
 
 	var cut *tailCut
 	for i, name := range plan.replay {
+		// ignoreHints scans instead and leaves the hint on disk.
+		if plan.hint != nil && plan.hint.ID == name.ID && !e.opts.ignoreHints {
+			var used bool
+			if used, err = e.replayHint(fsys, name, *plan.hint); err != nil {
+				return err
+			}
+			if used {
+				continue // the data file is not read (DD 2.4.3)
+			}
+			plan.remove = append(plan.remove, *plan.hint)
+		}
 		last := i == len(plan.replay)-1
 		if cut, err = e.replayFile(fsys, name, last); err != nil {
 			return err
@@ -112,11 +128,17 @@ func planRecovery(names []string) (recoveryPlan, error) {
 		plan.nextID = maxID + 1
 	}
 	for _, f := range files {
-		if f.Kind == storage.KindCompactTmp || (hasCompact && f.ID < compactID) {
+		switch {
+		case f.Kind == storage.KindHint && hasCompact && f.ID == compactID:
+			// The one hint whose data file survives (DD 2.4.6).
+			plan.hint = &f
+		case f.Readable() && (!hasCompact || f.ID >= compactID):
+			plan.replay = append(plan.replay, f)
+		default:
+			// *.tmp, a superseded data file, or a hint that is superseded
+			// or has no data file (DD 2.4.2).
 			plan.remove = append(plan.remove, f)
-			continue
 		}
-		plan.replay = append(plan.replay, f)
 	}
 	// The listing is sorted by name (compact_* before seg_*), so re-sort by ID.
 	slices.SortFunc(plan.replay, func(a, b storage.FileName) int { return cmp.Compare(a.ID, b.ID) })

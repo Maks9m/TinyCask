@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/Maks9m/TinyCask/internal/compactor"
 )
@@ -52,9 +53,16 @@ func (e *Engine) Compact(ctx context.Context) error {
 	if err != nil {
 		return e.compactError(err)
 	}
+	e.completedCompactions.Add(1)
+	if res.HintErr != nil {
+		// The merge is complete; the next Open scans this output instead
+		// (DD 2.5.4).
+		e.opts.Logger.Warn("engine: compaction finished without a hint file",
+			"output", job.Output, "err", res.HintErr)
+	}
 	e.opts.Logger.Info("engine: compaction finished",
 		"output", job.Output, "inputs", len(job.Inputs), "copied", res.Copied, "swapped", res.Swapped,
-		"input_bytes", res.InputBytes, "output_bytes", res.OutputBytes)
+		"input_bytes", res.InputBytes, "output_bytes", res.OutputBytes, "hint", res.HintErr == nil)
 	return nil
 }
 
@@ -105,6 +113,49 @@ func (e *Engine) endCompaction() {
 	defer e.mu.Unlock()
 	e.stopCompaction = nil
 	e.diskBytes.Store(e.store.DiskBytes())
+}
+
+// compactLoop is the automatic trigger (DD 2.5, "Умова запуску";
+// ARCHITECTURE §5.5): on every tick it checks the thresholds and, if they
+// are met, runs a merge to completion before reading the next tick, so its
+// own merges never overlap. Close cancels ctx, which also stops a running
+// merge, and waits for the loop (ARCHITECTURE §6).
+func (e *Engine) compactLoop(ctx context.Context, ticks <-chan time.Time, stop func()) {
+	defer stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			e.compactCheck(ctx)
+			e.opts.afterCompactCheck()
+		}
+	}
+}
+
+// compactCheck starts a merge when 1 - liveBytes/diskBytes ≥ CompactRatio
+// and diskBytes ≥ CompactMinBytes. A failed merge is logged here, since
+// there is no caller, and simply tried again at a later check: the
+// thresholds still hold. It leaves the engine read-only only if a sync
+// failed (DD 2.5.7), and a read-only engine is not checked again.
+func (e *Engine) compactCheck(ctx context.Context) {
+	if e.closed.Load() || !e.store.Writable() {
+		return
+	}
+	live, disk := e.liveBytes.Load(), e.diskBytes.Load()
+	if disk < e.opts.CompactMinBytes || garbageRatio(live, disk) < e.opts.CompactRatio {
+		return
+	}
+	err := e.Compact(ctx)
+	switch {
+	case err == nil, ctx.Err() != nil:
+		// Done, or Close is stopping the trigger.
+	case errors.Is(err, ErrCompactionRunning):
+		// A Compact call is merging already; that serves the same purpose.
+	default:
+		e.opts.Logger.Error("engine: automatic compaction failed, will retry at a later check",
+			"dir", e.dir, "read_only", !e.store.Writable(), "err", err)
+	}
 }
 
 // compactError translates a failed merge. A merge stopped by Close is

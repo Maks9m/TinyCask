@@ -18,6 +18,9 @@ type Stats struct {
 	// the store's own state, so it can never disagree with what a write
 	// would get (ARCHITECTURE §6).
 	ReadOnly bool
+	// Compactions is the number of merges that completed in this run,
+	// started by Compact or by the automatic trigger (DD 2.5).
+	Compactions uint64
 }
 
 // Stats returns the current counters (final values after Close). Read without
@@ -34,6 +37,7 @@ func (e *Engine) Stats() Stats {
 		DiskBytes:    disk,
 		GarbageRatio: garbageRatio(live, disk),
 		ReadOnly:     !e.store.Writable(),
+		Compactions:  e.completedCompactions.Load(),
 	}
 }
 

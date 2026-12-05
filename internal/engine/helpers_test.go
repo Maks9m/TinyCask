@@ -316,16 +316,30 @@ func maxDataID(tb testing.TB, fsys vfs.FS, dir string) uint32 {
 	return maxID
 }
 
-// dataFiles returns the data files in dir, in ID order.
+// dataFiles returns the data files in dir (segments, compaction outputs and
+// leftover .tmp outputs; not hints), in listing order.
 func dataFiles(tb testing.TB, fsys vfs.FS, dir string) []string {
+	tb.Helper()
+	return filesOfKind(tb, fsys, dir, func(k storage.FileKind) bool {
+		return k != storage.KindHint && k != storage.KindHintTmp
+	})
+}
+
+// hintFiles returns the finished hint files in dir.
+func hintFiles(tb testing.TB, fsys vfs.FS, dir string) []string {
+	tb.Helper()
+	return filesOfKind(tb, fsys, dir, func(k storage.FileKind) bool { return k == storage.KindHint })
+}
+
+func filesOfKind(tb testing.TB, fsys vfs.FS, dir string, keep func(storage.FileKind) bool) []string {
 	tb.Helper()
 	names, err := fsys.List(dir)
 	require.NoError(tb, err)
 	var out []string
 	for _, n := range names {
-		_, ok, err := storage.ParseFileName(n)
+		name, ok, err := storage.ParseFileName(n)
 		require.NoError(tb, err)
-		if ok {
+		if ok && keep(name.Kind) {
 			out = append(out, n)
 		}
 	}

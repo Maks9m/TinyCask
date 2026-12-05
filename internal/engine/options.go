@@ -14,9 +14,21 @@ const (
 	DefaultMaxKeySize uint32 = 1 << 10
 	// DefaultMaxValueSize is the default value limit (1 MiB).
 	DefaultMaxValueSize uint32 = 1 << 20
+	// DefaultCompactRatio is the default garbage ratio that triggers a
+	// merge (50%).
+	DefaultCompactRatio = 0.5
+	// DefaultCompactMinBytes is the default disk size below which no
+	// automatic merge starts (16 MiB).
+	DefaultCompactMinBytes int64 = 16 << 20
+	// DefaultCompactInterval is the trigger period the tinycask binary
+	// uses (10 s, ARCHITECTURE §12). Options leave the trigger off unless
+	// CompactInterval is set.
+	DefaultCompactInterval = 10 * time.Second
 )
 
-// Options configures an Engine. The zero value uses the defaults.
+// Options configures an Engine. The zero value uses the defaults, except
+// that the automatic compaction trigger is off: CompactInterval 0 disables
+// it, as the -compact-interval flag's 0 does (ARCHITECTURE §12).
 type Options struct {
 	// MaxSegmentSize is the roll threshold. A bigger record still fits, alone
 	// in its own segment.
@@ -38,8 +50,25 @@ type Options struct {
 	// with Sync == SyncInterval (DD 2.8.3).
 	SyncInterval time.Duration
 
+	// CompactRatio is the garbage ratio, 1 - LiveBytes/DiskBytes, at which
+	// the automatic trigger starts a merge (default 0.5). It must be in
+	// [0, 1]; 0 means the default.
+	CompactRatio float64
+	// CompactMinBytes is the DiskBytes below which the trigger never
+	// starts a merge (default 16 MiB), so a small store is left alone.
+	CompactMinBytes int64
+	// CompactInterval is how often the trigger checks both thresholds
+	// (DD 2.8). 0 disables the trigger; Compact still works.
+	CompactInterval time.Duration
+
 	// newTicker starts the sync ticker; tests swap in a hand-driven channel.
 	newTicker tickerFunc
+	// newCompactTicker starts the compaction trigger's ticker, likewise.
+	newCompactTicker tickerFunc
+	// ignoreHints makes recovery scan every data file and leave hint files
+	// alone, so tests can compare a KeyDir built from hints with one built
+	// by a full scan (DD 3.4, property 7).
+	ignoreHints bool
 
 	// Test hooks (ARCHITECTURE §6): each marks one point where another
 	// goroutine may interleave, so a test can pause there. All default to
@@ -47,6 +76,9 @@ type Options struct {
 
 	// afterTick runs after each interval sync; tests wait on it.
 	afterTick func()
+	// afterCompactCheck runs after each check of the compaction trigger,
+	// once the merge it started (if any) has returned; tests wait on it.
+	afterCompactCheck func()
 	// afterAppend runs in the commit leader right after a frame lands,
 	// with the writer lock held, before KeyDir is updated.
 	afterAppend func()
@@ -61,6 +93,30 @@ type Options struct {
 	// afterSwap runs in a compaction after the KeyDir swap, before the
 	// inputs are dropped; no engine lock is held.
 	afterSwap func()
+}
+
+// compactDefaults fills and checks the compaction trigger's fields.
+func (o Options) compactDefaults() (Options, error) {
+	// Written so that NaN fails too.
+	if !(o.CompactRatio >= 0 && o.CompactRatio <= 1) {
+		return o, fmt.Errorf("engine: CompactRatio %v is outside [0, 1]", o.CompactRatio)
+	}
+	if o.CompactRatio == 0 {
+		o.CompactRatio = DefaultCompactRatio
+	}
+	if o.CompactMinBytes < 0 {
+		return o, fmt.Errorf("engine: CompactMinBytes %d is negative", o.CompactMinBytes)
+	}
+	if o.CompactMinBytes == 0 {
+		o.CompactMinBytes = DefaultCompactMinBytes
+	}
+	if o.CompactInterval < 0 {
+		return o, fmt.Errorf("engine: CompactInterval %v is negative", o.CompactInterval)
+	}
+	if o.newCompactTicker == nil {
+		o.newCompactTicker = realTicker
+	}
+	return o, nil
 }
 
 // withDefaults fills zero fields and rejects impossible values.
@@ -99,7 +155,14 @@ func (o Options) withDefaults() (Options, error) {
 	if o.newTicker == nil {
 		o.newTicker = realTicker
 	}
-	hooks := []*func(){&o.afterTick, &o.afterAppend, &o.afterDeleteCheck, &o.afterLookup, &o.afterCopy, &o.afterSwap}
+	o, err := o.compactDefaults()
+	if err != nil {
+		return o, err
+	}
+	hooks := []*func(){
+		&o.afterTick, &o.afterCompactCheck, &o.afterAppend, &o.afterDeleteCheck,
+		&o.afterLookup, &o.afterCopy, &o.afterSwap,
+	}
 	for _, hook := range hooks {
 		if *hook == nil {
 			*hook = func() {}

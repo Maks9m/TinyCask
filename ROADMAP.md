@@ -230,7 +230,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Compact|InterruptedCompaction|GetDuringCompact' ./internal/index/ ./internal/compactor/ ./internal/engine/`
 
 ## G6 — Hint files, automatic trigger, core-size checkpoint (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/hint-files`
 - **Goal:** Startup reads hints instead of compaction outputs, with a safe fallback; compaction starts by itself; and we know whether the core reaches 3,000 lines. Part of the scope extension (hint files); replaces T3.3.
 - **Read first:** DD 2.2.2, 2.4.6, 2.5.4, 2.8, 3.4 (property 7), 4.4; ARCHITECTURE §3.2, §5.4 step 3, §5.5 steps 2 and 4, §12.

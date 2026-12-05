@@ -18,6 +18,11 @@ var ErrInvalidRecord = errors.New("storage: invalid record")
 // ARCHITECTURE §3.3).
 var ErrBadFileName = errors.New("storage: malformed data file name")
 
+// ErrBadHint reports a hint file that breaks a trust rule of DD 2.4.6 or
+// could not be read. The hint is optional, so the caller discards it and
+// scans the data file instead (ARCHITECTURE §3.2).
+var ErrBadHint = errors.New("storage: hint file not trusted")
+
 // ErrFileNotFound reports a read from, or a drop of, a data file ID (segment
 // or compaction output) the Store does not hold. During Get it means a
 // compaction won the race: redo the lookup (ARCHITECTURE §5.2).
