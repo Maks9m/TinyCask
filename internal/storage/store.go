@@ -11,17 +11,6 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs"
 )
 
-// StoreOptions configures a Store. The zero value uses the defaults.
-type StoreOptions struct {
-	// Limits cap a single ReadAt at the largest allowed record.
-	Limits Limits
-}
-
-func (o StoreOptions) withDefaults() StoreOptions {
-	o.Limits = o.Limits.withDefaults()
-	return o
-}
-
 // Store is the set of open data files in one directory, keyed by file ID: at
 // most one active segment (takes appends) plus read-only sealed files.
 //
@@ -36,7 +25,6 @@ func (o StoreOptions) withDefaults() StoreOptions {
 type Store struct {
 	fsys vfs.FS
 	dir  string
-	opts StoreOptions
 
 	damaged atomic.Bool // one-way
 
@@ -49,11 +37,10 @@ type Store struct {
 }
 
 // NewStore returns an empty Store for dir without touching any files.
-func NewStore(fsys vfs.FS, dir string, opts StoreOptions) *Store {
+func NewStore(fsys vfs.FS, dir string) *Store {
 	return &Store{
 		fsys: fsys,
 		dir:  dir,
-		opts: opts.withDefaults(),
 		segs: make(map[uint32]*segment),
 	}
 }
@@ -78,8 +65,11 @@ func (s *Store) CreateActive(id uint32) error {
 	return s.syncDir()
 }
 
-// Register opens an existing sealed file (old segment or compaction output)
-// for reading. Its ID must be free and below the active segment's.
+// Register opens an existing file (old segment or compaction output), seals
+// it (Sync, then mark sealed) and adds it for reading. Its ID must be free
+// and below the active segment's. The Sync makes every byte recovery
+// replayed durable before writes start (DD 2.4.5, DD 2.7.2); if it fails the
+// Store is damaged.
 func (s *Store) Register(name FileName) error {
 	if !name.Readable() {
 		return fmt.Errorf("storage: register %s: kind %v holds no readable records", name, name.Kind)
@@ -91,8 +81,11 @@ func (s *Store) Register(name FileName) error {
 	if err != nil {
 		return err
 	}
+	if err := s.seal(seg, nil); err != nil {
+		// Nothing was written through seg, so closing it cannot lose data.
+		return errors.Join(err, seg.close())
+	}
 	if err := s.install(seg, addSealed, nil); err != nil {
-		// seg was only read, so closing it cannot lose data.
 		return errors.Join(err, seg.close())
 	}
 	return nil
@@ -123,10 +116,11 @@ func (s *Store) Append(frame []byte) (fileID uint32, offset int64, err error) {
 
 // ReadAt reads exactly n bytes at offset from fileID in one positional read;
 // completed appends are visible at once. Unknown or dropped file:
-// ErrSegmentNotFound. n out of 1..MaxRecordSize or past EOF: ErrCorrupt.
+// ErrSegmentNotFound. A range outside the file is ErrCorrupt, rejected before
+// allocating; no size limit applies (DD 2.2.1).
 func (s *Store) ReadAt(fileID uint32, offset, n int64) ([]byte, error) {
-	if maxN := s.opts.Limits.MaxRecordSize(); n < 1 || n > maxN {
-		return nil, fmt.Errorf("%w: read of %d bytes from file %d: want 1..%d", ErrCorrupt, n, fileID, maxN)
+	if n < 1 {
+		return nil, fmt.Errorf("%w: read of %d bytes from file %d", ErrCorrupt, n, fileID)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -140,11 +134,14 @@ func (s *Store) ReadAt(fileID uint32, offset, n int64) ([]byte, error) {
 	return seg.readAt(offset, n)
 }
 
-// Roll seals the active segment and makes seg_<nextID>.data active: sync
-// current, create next, install, sync dir (invariant 7). Caller serializes.
+// Roll seals the active segment and makes seg_<nextID>.data active
+// (ARCHITECTURE §5.6): sync current, create next, mark current sealed,
+// install, sync dir. Caller serializes.
 //
-// A failed sync damages the Store. If only the create fails, the current
-// segment stays active and writable.
+// The next file never exists before the current one is durable, so a power
+// loss cannot leave a torn tail in a file that is no longer the newest
+// (DD 2.4.4, DD 2.7.2). A failed sync damages the Store. A failed create
+// leaves the current segment synced, unsealed, active and writable.
 func (s *Store) Roll(nextID uint32) error {
 	if err := s.writable(); err != nil {
 		return err
@@ -156,18 +153,42 @@ func (s *Store) Roll(nextID uint32) error {
 	if err = s.checkAdd(nextID, addRoll, cur); err != nil {
 		return err
 	}
-	if err = cur.sync(); err != nil {
-		s.damaged.Store(true)
-		return fmt.Errorf("%w: seal: %w", ErrSegmentDamaged, err)
-	}
-	next, err := createSegment(s.fsys, s.dir, FileName{Kind: KindSegment, ID: nextID})
+	var next *segment
+	err = s.seal(cur, func() error {
+		var cerr error
+		next, cerr = createSegment(s.fsys, s.dir, FileName{Kind: KindSegment, ID: nextID})
+		return cerr
+	})
 	if err != nil {
 		return err
 	}
 	if err = s.install(next, addRoll, cur); err != nil {
-		return errors.Join(err, s.discard(next))
+		// cur is sealed but still active: no segment takes appends any more.
+		s.damaged.Store(true)
+		return errors.Join(fmt.Errorf("%w: roll: %w", ErrSegmentDamaged, err), s.discard(next))
 	}
 	return s.syncDir()
+}
+
+// seal is the Store's one sealing operation and the only code that sets the
+// flag (ARCHITECTURE §6): Sync, then mark sealed, so a sealed file is always
+// a synced one (DD 2.7.2). A failed Sync damages the Store; fsync is never
+// retried.
+//
+// between, if not nil, runs after the Sync and before the mark; if it fails
+// the file stays unsealed. Roll creates the next segment there.
+func (s *Store) seal(seg *segment, between func() error) error {
+	if err := seg.sync(); err != nil {
+		s.damaged.Store(true)
+		return fmt.Errorf("%w: seal: %w", ErrSegmentDamaged, err)
+	}
+	if between != nil {
+		if err := between(); err != nil {
+			return err
+		}
+	}
+	seg.sealed.Store(true)
+	return nil
 }
 
 // Drop removes sealed files from the set, then closes, deletes and syncs the
@@ -314,11 +335,9 @@ func (s *Store) install(seg *segment, mode addMode, cur *segment) error {
 		return err
 	}
 	s.segs[seg.name.ID] = seg
+	// cur (addRoll) and seg (addSealed) were already sealed by seal.
 	switch mode {
-	case addActive:
-		s.active = seg
-	case addRoll:
-		cur.sealed.Store(true)
+	case addActive, addRoll:
 		s.active = seg
 	case addSealed:
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"path/filepath"
 	"sync"
@@ -29,7 +30,6 @@ const (
 type Engine struct {
 	dir    string
 	opts   Options
-	limits storage.Limits
 	lock   io.Closer
 	store  *storage.Store
 	keydir *index.KeyDir
@@ -56,15 +56,16 @@ type Engine struct {
 // held), replays data files into KeyDir (ARCHITECTURE §5.4) and creates a new
 // active segment.
 //
-// Corruption outside the highest-ID file fails with ErrCorrupt and changes
-// nothing; a torn tail in the highest-ID file is cut and synced.
+// Only a torn tail (DD 2.4.4) in the newest seg_ file is cut and synced. Any
+// other early stop, or a malformed data-file name, fails with ErrCorrupt and
+// leaves the directory as it was.
 func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 	opts, err := opts.withDefaults()
 	if err != nil {
 		return nil, err
 	}
-	if err = fsys.MkdirAll(dir); err != nil {
-		return nil, fmt.Errorf("engine: create directory %s: %w", dir, err)
+	if err = createDir(fsys, dir); err != nil {
+		return nil, translate(err)
 	}
 	lock, err := fsys.Lock(filepath.Join(dir, lockFileName))
 	if err != nil {
@@ -73,9 +74,8 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 	e := &Engine{
 		dir:    dir,
 		opts:   opts,
-		limits: opts.limits(),
 		lock:   lock,
-		store:  storage.NewStore(fsys, dir, storage.StoreOptions{Limits: opts.limits()}),
+		store:  storage.NewStore(fsys, dir),
 		keydir: index.New(),
 	}
 	if err = e.recover(fsys); err != nil {
@@ -85,17 +85,21 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 	return e, nil
 }
 
-// Put stores value under key (ARCHITECTURE §5.1).
+// Put stores value under key (ARCHITECTURE §5.1). It is the only operation
+// that checks MaxKeySize and MaxValueSize (DD 2.8.2).
 func (e *Engine) Put(key, value []byte) error {
 	// Fast path; writableLocked re-checks under the lock for a racing Close.
 	if e.closed.Load() {
 		return ErrClosed
 	}
-	if err := e.checkKey(key); err != nil {
+	if err := checkKey(key); err != nil {
 		return err
 	}
-	if uint64(len(value)) > uint64(e.limits.MaxValueSize) {
-		return fmt.Errorf("%w: %d bytes, limit %d", ErrValueTooLarge, len(value), e.limits.MaxValueSize)
+	if uint64(len(key)) > uint64(e.opts.MaxKeySize) {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrKeyTooLarge, len(key), e.opts.MaxKeySize)
+	}
+	if uint64(len(value)) > uint64(e.opts.MaxValueSize) {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrValueTooLarge, len(value), e.opts.MaxValueSize)
 	}
 	ts := e.timestamp()
 	frame, err := e.encode(storage.Record{Timestamp: ts, Type: storage.TypePut, Key: key, Value: value})
@@ -126,7 +130,7 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
-	if err := e.checkKey(key); err != nil {
+	if err := checkKey(key); err != nil {
 		return nil, err
 	}
 	var lastErr error
@@ -156,7 +160,7 @@ func (e *Engine) readValue(key []byte, entry index.CommandIndex) ([]byte, error)
 		}
 		return nil, translate(fmt.Errorf("engine: get: %w", err))
 	}
-	rec, err := storage.Decode(buf, e.limits)
+	rec, err := storage.Decode(buf)
 	if err != nil {
 		return nil, translate(fmt.Errorf("engine: get: file %d offset %d: %w", entry.FileID, off, err))
 	}
@@ -174,7 +178,7 @@ func (e *Engine) Delete(key []byte) error {
 	if e.closed.Load() {
 		return ErrClosed
 	}
-	if err := e.checkKey(key); err != nil {
+	if err := checkKey(key); err != nil {
 		return err
 	}
 	frame, err := e.encode(storage.Record{Timestamp: e.timestamp(), Type: storage.TypeDelete, Key: key})
@@ -276,20 +280,19 @@ func (e *Engine) fail(err error) error {
 	return translate(err)
 }
 
-func (e *Engine) checkKey(key []byte) error {
-	switch {
-	case len(key) < storage.MinKeySize:
+// checkKey rejects only an empty key: Get and Delete must reach records of
+// any size, so they skip the size limits (DD 2.8.2).
+func checkKey(key []byte) error {
+	if len(key) < storage.MinKeySize {
 		return ErrInvalidKey
-	case uint64(len(key)) > uint64(e.limits.MaxKeySize):
-		return fmt.Errorf("%w: %d bytes, limit %d", ErrKeyTooLarge, len(key), e.limits.MaxKeySize)
 	}
 	return nil
 }
 
-// encode builds the frame outside the writer lock. Sizes are pre-checked, so
+// encode builds the frame outside the writer lock. The key is pre-checked, so
 // an error here is a bug.
 func (e *Engine) encode(r storage.Record) ([]byte, error) {
-	frame, err := storage.Encode(r, e.limits)
+	frame, err := storage.Encode(r)
 	if err != nil {
 		return nil, fmt.Errorf("engine: encode: %w", err)
 	}
@@ -308,6 +311,40 @@ func (e *Engine) entrySize(key []byte, entry index.CommandIndex, ok bool) int64 
 // wraparound is harmless.
 func (e *Engine) timestamp() uint64 {
 	return uint64(e.opts.Now().UnixNano())
+}
+
+// createDir creates dir and any missing parents, then syncs the parent of
+// every directory it created so the new entries survive a power loss
+// (DD 2.4.1, DD 2.7.2). An existing dir is left alone.
+func createDir(fsys vfs.FS, dir string) error {
+	var created []string
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		_, err := fsys.List(d)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("engine: create directory %s: %w", dir, err)
+		}
+		created = append(created, d)
+		if parent := filepath.Dir(d); parent == d {
+			break // a missing root: nothing above it to sync
+		}
+	}
+	if len(created) == 0 {
+		return nil
+	}
+	if err := fsys.MkdirAll(dir); err != nil {
+		return fmt.Errorf("engine: create directory %s: %w", dir, err)
+	}
+	for _, d := range created {
+		if parent := filepath.Dir(d); parent != d {
+			if err := fsys.SyncDir(parent); err != nil {
+				return fmt.Errorf("engine: sync directory %s after creating %s: %w", parent, d, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) releaseLock() error {

@@ -10,7 +10,7 @@ import (
 var ErrCorrupt = errors.New("storage: corrupt record")
 
 // ErrInvalidRecord reports that Encode got a record breaking the format rules.
-// It is a caller bug: the engine validates sizes first.
+// It is a caller bug: the engine validates keys first.
 var ErrInvalidRecord = errors.New("storage: invalid record")
 
 // ErrBadFileName reports a data-file name with a malformed ID. TinyCask never
@@ -38,19 +38,20 @@ var ErrSegmentOrder = errors.New("storage: file ID out of order")
 // ErrStoreClosed reports a call on a Store after Close.
 var ErrStoreClosed = errors.New("storage: store closed")
 
-// violation names the rule a record breaks, shared by Encode and Decode.
+// violation names the structure rule a record breaks (DD 2.2.1), shared by
+// Encode and Decode. Tests pick damage cases by these names.
 type violation string
 
 const (
 	violShortHeader    violation = "short header"
 	violUnknownType    violation = "unknown record type"
 	violEmptyKey       violation = "empty key"
-	violKeyTooLarge    violation = "key size over limit"
-	violValueTooLarge  violation = "value size over limit"
 	violTombstoneValue violation = "tombstone with non-zero value size"
 	violShortPayload   violation = "short payload"
 	violTrailingBytes  violation = "trailing bytes after record"
 	violChecksum       violation = "checksum mismatch"
+	// violFieldOverflow is Encode-only: a length a uint32 field can't hold.
+	violFieldOverflow violation = "size does not fit its field"
 )
 
 // recordError is behind ErrCorrupt and ErrInvalidRecord. It keeps the rule

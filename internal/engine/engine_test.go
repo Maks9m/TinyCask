@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,7 @@ func TestOpen_CreatesDirectoryLockAndFirstSegment(t *testing.T) {
 func TestOpen_SecondOpenReturnsErrLocked(t *testing.T) {
 	e, fsys := openSim(t)
 
-	_, err := Open(fsys, testDir, testOptions())
+	_, err := Open(fsys, testDir, testOptions(limits{}))
 	require.ErrorIs(t, err, ErrLocked)
 	require.ErrorIs(t, err, vfs.ErrLocked)
 
@@ -47,7 +48,7 @@ func TestOpen_MalformedDataFileName(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	_, err = Open(fsys, testDir, testOptions())
+	_, err = Open(fsys, testDir, testOptions(limits{}))
 	require.ErrorIs(t, err, storage.ErrBadFileName)
 
 	requireLockFree(t, fsys, testDir)
@@ -62,7 +63,7 @@ func TestOpen_IgnoresUnknownFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	openTest(t, fsys, testOptions())
+	openTest(t, fsys, testOptions(limits{}))
 	assert.Equal(t, []string{storage.SegmentName(firstSegmentID)}, dataFiles(t, fsys, testDir))
 }
 
@@ -73,10 +74,15 @@ func TestOpen_RejectsNegativeSegmentSize(t *testing.T) {
 	assert.Empty(t, mustList(t, fsys, "/"), "invalid options must fail before touching the FS")
 }
 
+// TestOpen_Defaults compares with the literal DD 2.8 values, not the
+// constants, so a wrong constant cannot hide behind itself.
 func TestOpen_Defaults(t *testing.T) {
 	e := openTest(t, simfs.New(), Options{})
-	assert.Equal(t, DefaultMaxSegmentSize, e.opts.MaxSegmentSize)
-	assert.Equal(t, storage.DefaultLimits(), e.limits)
+	assert.Equal(t, int64(64<<20), e.opts.MaxSegmentSize, "segment size: 64 MiB")
+	assert.Equal(t, uint32(1024), e.opts.MaxKeySize, "key limit: 1 KiB")
+	assert.Equal(t, uint32(1<<20), e.opts.MaxValueSize, "value limit: 1 MiB")
+	assert.Equal(t, SyncInterval, e.opts.Sync)
+	assert.Equal(t, time.Second, e.opts.SyncInterval)
 	assert.NotNil(t, e.opts.Now)
 }
 
@@ -127,7 +133,7 @@ func TestEngine_GetReturnsCallerOwnedCopy(t *testing.T) {
 
 func TestEngine_SizeLimits(t *testing.T) {
 	const maxKey, maxValue = 16, 64
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.MaxKeySize, opts.MaxValueSize = maxKey, maxValue
 	e := openTest(t, simfs.New(), opts)
 	okKey := []byte(strings.Repeat("k", maxKey))
@@ -145,9 +151,11 @@ func TestEngine_SizeLimits(t *testing.T) {
 		{"put key over limit", func() error { return e.Put(longKey, okValue) }, ErrKeyTooLarge},
 		{"put value over limit", func() error { return e.Put(okKey, longValue) }, ErrValueTooLarge},
 		{"get empty key", func() error { _, err := e.Get(nil); return err }, ErrInvalidKey},
-		{"get key over limit", func() error { _, err := e.Get(longKey); return err }, ErrKeyTooLarge},
 		{"delete empty key", func() error { return e.Delete(nil) }, ErrInvalidKey},
-		{"delete key over limit", func() error { return e.Delete(longKey) }, ErrKeyTooLarge},
+		// Get and Delete skip the size limits (DD 2.8.2): a long key is just
+		// a key that is not there.
+		{"get key over limit", func() error { _, err := e.Get(longKey); return err }, ErrKeyNotFound},
+		{"delete key over limit", func() error { return e.Delete(longKey) }, ErrKeyNotFound},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,7 +303,7 @@ func TestEngine_TimestampComesFromClock(t *testing.T) {
 
 func TestEngine_CloseIsIdempotentAndFinal(t *testing.T) {
 	fsys := simfs.New()
-	e, err := Open(fsys, testDir, testOptions())
+	e, err := Open(fsys, testDir, testOptions(limits{}))
 	require.NoError(t, err)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))
 

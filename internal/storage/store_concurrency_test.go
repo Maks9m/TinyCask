@@ -34,14 +34,14 @@ func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 	)
 	rng := testRand(t)
 	dir := t.TempDir()
-	s := NewStore(vfs.OSFS{}, dir, StoreOptions{Limits: testLimits})
+	s := NewStore(vfs.OSFS{}, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 
 	require.NoError(t, s.CreateActive(1))
 	var sealed []storedFrame
 	for id := uint32(1); id <= sealedFiles; id++ {
 		for j := range perFile {
-			frame := testFrame(t, fmt.Sprintf("s%d-%d", id, j), rng.IntN(int(testLimits.MaxValueSize)+1))
+			frame := testFrame(t, fmt.Sprintf("s%d-%d", id, j), rng.IntN(testMaxValueSize+1))
 			sealed = append(sealed, storedFrame{id: id, off: appendFrame(t, s, frame, id), frame: frame})
 		}
 		require.NoError(t, s.Roll(id+1))
@@ -51,7 +51,7 @@ func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 	// The writer sets active[i].off, then publishes i+1; readers stay below it.
 	active := make([]storedFrame, activeFrames)
 	for i := range active {
-		active[i] = storedFrame{id: activeID, frame: testFrame(t, fmt.Sprintf("a%d", i), rng.IntN(int(testLimits.MaxValueSize)+1))}
+		active[i] = storedFrame{id: activeID, frame: testFrame(t, fmt.Sprintf("a%d", i), rng.IntN(testMaxValueSize+1))}
 	}
 	var published atomic.Int64
 

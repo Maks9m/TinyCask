@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"strings"
 	"testing"
@@ -19,7 +20,7 @@ import (
 func openFault(tb testing.TB) (*Engine, *faultFS) {
 	tb.Helper()
 	fsys := newFaultFS()
-	return openTest(tb, fsys, testOptions()), fsys
+	return openTest(tb, fsys, testOptions(limits{})), fsys
 }
 
 func TestFault_FailedAppendIsRolledBack(t *testing.T) {
@@ -161,9 +162,12 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := newFaultFS()
+			// The directory exists, so the faults hit recovery's List and the
+			// active segment's SyncDir, not the directory creation.
+			require.NoError(t, fsys.MkdirAll(testDir))
 			fsys.arm(tc.op, fault{err: errInjected})
 
-			_, err := Open(fsys, testDir, testOptions())
+			_, err := Open(fsys, testDir, testOptions(limits{}))
 			require.ErrorIs(t, err, tc.wantErr)
 			require.ErrorIs(t, err, errInjected)
 
@@ -172,9 +176,48 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 	}
 }
 
+// TestFault_RegisterSyncFails: recovery seals each replayed file with an
+// fsync (DD 2.4.5). If it fails Open fails, releases LOCK and leaves the data
+// alone, and the next Open recovers everything.
+func TestFault_RegisterSyncFails(t *testing.T) {
+	fsys := newFaultFS()
+	h, _, _ := buildMultiSegment(t, fsys, testDir)
+	before := snapshot(t, fsys, testDir)
+
+	fsys.arm(opSync, fault{err: errInjected}) // no torn tail: the first sync is Register's
+	_, err := Open(fsys, testDir, testOptions(limits{}))
+	require.ErrorIs(t, err, errInjected)
+	requireLockFree(t, fsys, testDir)
+	assert.Equal(t, before, snapshot(t, fsys, testDir))
+
+	h.check(t, reopen(t, fsys, fsys.sim, testDir, testOptions(limits{})))
+}
+
+// TestFault_CreateDirectory: a failed fsync of a new data directory's parent
+// fails Open before LOCK is taken (DD 2.4.1, DD 2.7.3).
+func TestFault_CreateDirectory(t *testing.T) {
+	for _, op := range []fsOp{opList, opSyncDir} {
+		t.Run(string(op), func(t *testing.T) {
+			fsys := newFaultFS()
+			fsys.arm(op, fault{err: errInjected})
+
+			_, err := Open(fsys, testDir, testOptions(limits{}))
+			require.ErrorIs(t, err, errInjected)
+			names, err := fsys.List(testDir)
+			if !errors.Is(err, fs.ErrNotExist) {
+				require.NoError(t, err)
+				assert.NotContains(t, names, lockFileName, "LOCK must not be taken")
+			}
+
+			e := reopen(t, fsys, fsys.sim, testDir, testOptions(limits{}))
+			require.NoError(t, e.Put([]byte("k"), []byte("v")))
+		})
+	}
+}
+
 func TestFault_CloseSyncFailure(t *testing.T) {
 	fsys := newFaultFS()
-	e, err := Open(fsys, testDir, testOptions())
+	e, err := Open(fsys, testDir, testOptions(limits{}))
 	require.NoError(t, err)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))
 
@@ -215,7 +258,7 @@ func TestCrash_PartialWrite(t *testing.T) {
 		for _, tp := range tearPoints {
 			t.Run(rs.name+"/"+tp.name, func(t *testing.T) {
 				fsys := simfs.New()
-				opts := testOptions()
+				opts := testOptions(limits{})
 				opts.Sync = rs.sync
 				e, err := Open(fsys, testDir, opts)
 				require.NoError(t, err)
@@ -238,7 +281,7 @@ func TestCrash_PartialWrite(t *testing.T) {
 				require.Error(t, e.Close(), "every handle died in the crash")
 
 				fsys.Restart(rs.opts...)
-				e2 := reopen(t, fsys, testDir, opts)
+				e2 := reopen(t, fsys, fsys, testDir, opts)
 				_, err = e2.Get([]byte(tornKey))
 				require.ErrorIs(t, err, ErrKeyNotFound)
 				h.check(t, e2)
@@ -262,7 +305,7 @@ func TestFault_NoSpace(t *testing.T) {
 		bigValue   = 10 << 10  // 10 KB: cannot fit
 	)
 	fsys := simfs.New()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.MaxSegmentSize = 64 << 10
 	e := openTest(t, fsys, opts)
 	fsys.SetQuota(quota)
@@ -289,7 +332,7 @@ func TestFault_NoSpace(t *testing.T) {
 	h.check(t, e)
 
 	require.NoError(t, e.Close())
-	h.check(t, reopen(t, fsys, testDir, opts))
+	h.check(t, reopen(t, fsys, fsys, testDir, opts))
 }
 
 // TestCrash_PowerLoss drops unsynced bytes on restart. sync=always loses no
@@ -297,7 +340,7 @@ func TestFault_NoSpace(t *testing.T) {
 func TestCrash_PowerLoss(t *testing.T) {
 	t.Run("sync=always keeps every acknowledged write", func(t *testing.T) {
 		fsys := simfs.New()
-		opts := testOptions()
+		opts := testOptions(limits{})
 		opts.Sync = SyncAlways
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(t, err)
@@ -312,12 +355,12 @@ func TestCrash_PowerLoss(t *testing.T) {
 
 		fsys.Restart(simfs.LoseUnsynced)
 		require.Error(t, e.Close(), "every handle died in the power loss")
-		h.check(t, reopen(t, fsys, testDir, opts))
+		h.check(t, reopen(t, fsys, fsys, testDir, opts))
 	})
 
 	t.Run("sync=never recovers a prefix", func(t *testing.T) {
 		fsys := simfs.New()
-		opts := testOptions()
+		opts := testOptions(limits{})
 		opts.Sync = SyncNever
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(t, err)
@@ -333,7 +376,7 @@ func TestCrash_PowerLoss(t *testing.T) {
 
 		fsys.Restart(simfs.LoseUnsynced)
 		require.Error(t, e.Close(), "every handle died in the power loss")
-		e2 := reopen(t, fsys, testDir, opts)
+		e2 := reopen(t, fsys, fsys, testDir, opts)
 
 		got := recoveredState(t, e2, ops)
 		p := longestMatchingPrefix(ops, got)

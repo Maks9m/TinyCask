@@ -18,10 +18,10 @@ import (
 func TestEngine_EndToEndOnOSFS(t *testing.T) {
 	fsys := vfs.OSFS{}
 	dir := filepath.Join(t.TempDir(), "nested", "data")
-	e, err := Open(fsys, dir, testOptions())
+	e, err := Open(fsys, dir, testOptions(limits{}))
 	require.NoError(t, err)
 
-	_, err = Open(fsys, dir, testOptions())
+	_, err = Open(fsys, dir, testOptions(limits{}))
 	require.ErrorIs(t, err, ErrLocked)
 
 	value := strings.Repeat("v", 300)

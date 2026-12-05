@@ -15,8 +15,12 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs"
 )
 
-// testLimits keeps records small: max frame is HeaderSize + 16 + 64 bytes.
-var testLimits = Limits{MaxKeySize: 16, MaxValueSize: 64}
+// Random test records stay small: at most HeaderSize + 16 + 64 bytes. These
+// bound the generators only; storage itself has no size limits (DD 2.2.1).
+const (
+	testMaxKeySize   = 16
+	testMaxValueSize = 64
+)
 
 // newTestStore returns a Store over a faultFS in a temp dir, closed at cleanup
 // (Close is idempotent, so tests may close it too).
@@ -24,7 +28,7 @@ func newTestStore(tb testing.TB) (*Store, *faultFS, string) {
 	tb.Helper()
 	dir := tb.TempDir()
 	ffs := newFaultFS()
-	s := NewStore(ffs, dir, StoreOptions{Limits: testLimits})
+	s := NewStore(ffs, dir)
 	tb.Cleanup(func() { require.NoError(tb, s.Close()) })
 	return s, ffs, dir
 }
@@ -33,7 +37,7 @@ func newTestStore(tb testing.TB) (*Store, *faultFS, string) {
 func testFrame(tb testing.TB, key string, valueLen int) []byte {
 	tb.Helper()
 	value := bytes.Repeat([]byte{byte('a' + valueLen%26)}, valueLen)
-	frame, err := Encode(Record{Timestamp: 1, Type: TypePut, Key: []byte(key), Value: value}, testLimits)
+	frame, err := Encode(Record{Timestamp: 1, Type: TypePut, Key: []byte(key), Value: value})
 	require.NoError(tb, err)
 	return frame
 }
@@ -74,7 +78,7 @@ func TestStore_AppendThenReadAtSeesBytesImmediately(t *testing.T) {
 		got, err := s.ReadAt(1, off, int64(len(frame)))
 		require.NoError(t, err)
 		assert.Equal(t, frame, got)
-		rec, err := Decode(got, testLimits)
+		rec, err := Decode(got)
 		require.NoError(t, err)
 		assert.Equal(t, fmt.Sprintf("key-%d", i), string(rec.Key))
 	}
@@ -133,6 +137,8 @@ func TestStore_CreateActiveRejectsBadIDs(t *testing.T) {
 	})
 }
 
+// The current segment is durable before the next file exists (ARCHITECTURE
+// §5.6, DD 2.7.2).
 func TestStore_RollSyncsThenCreatesThenSyncsDir(t *testing.T) {
 	t.Parallel()
 	s, ffs, dir := newTestStore(t)
@@ -146,7 +152,7 @@ func TestStore_RollSyncsThenCreatesThenSyncsDir(t *testing.T) {
 		"sync " + SegmentName(1),
 		"create " + SegmentName(2),
 		"syncdir " + filepath.Base(dir),
-	}, opsSince(ffs, mark), "invariant 7: fsync before sealing, SyncDir after create")
+	}, opsSince(ffs, mark), "DD 2.7.2: fsync before sealing, SyncDir after create")
 
 	f2 := testFrame(t, "two", 20)
 	assert.Equal(t, int64(0), appendFrame(t, s, f2, 2), "the new segment starts empty")
@@ -196,7 +202,7 @@ func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 	dir := t.TempDir()
 
 	// An earlier run left two segments and a compaction output.
-	first := NewStore(vfs.OSFS{}, dir, StoreOptions{Limits: testLimits})
+	first := NewStore(vfs.OSFS{}, dir)
 	require.NoError(t, first.CreateActive(1))
 	f1, f2 := testFrame(t, "one", 5), testFrame(t, "two", 50)
 	appendFrame(t, first, f1, 1)
@@ -210,10 +216,15 @@ func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cf.Close())
 
-	s := NewStore(newFaultFS(), dir, StoreOptions{Limits: testLimits})
+	ffs := newFaultFS()
+	s := NewStore(ffs, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	require.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 1}))
+	mark := len(ffs.ops())
 	require.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 2}))
+	assert.Equal(t, []string{"open " + SegmentName(2), "size " + SegmentName(2), "sync " + SegmentName(2)},
+		opsSince(ffs, mark),
+		"DD 2.7.2: Register seals by syncing first, so replayed bytes are durable")
 	require.NoError(t, s.Register(FileName{Kind: KindCompact, ID: 3}))
 	require.NoError(t, s.CreateActive(4))
 
@@ -252,7 +263,8 @@ func TestStore_ReadAtRejectsBadRanges(t *testing.T) {
 		{"unknown file", 7, 0, size, []error{ErrSegmentNotFound}},
 		{"zero length", 1, 0, 0, []error{ErrCorrupt}},
 		{"negative length", 1, 0, -1, []error{ErrCorrupt}},
-		{"longer than the largest record", 1, 0, testLimits.MaxRecordSize() + 1, []error{ErrCorrupt}},
+		{"one byte longer than the file", 1, 0, size + 1, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
+		{"4 GiB length is refused before allocating", 1, 0, math.MaxUint32 + HeaderSize, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
 		{"negative offset", 1, -1, size, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
 		{"runs past the end", 1, 1, size, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
 		{"starts past the end", 1, size + 100, 1, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
@@ -385,7 +397,7 @@ func TestStore_CloseSyncsActiveAndClosesEverything(t *testing.T) {
 	assert.False(t, ok)
 
 	// Everything written is still on disk for the next run.
-	again := NewStore(vfs.OSFS{}, dir, StoreOptions{Limits: testLimits})
+	again := NewStore(vfs.OSFS{}, dir)
 	t.Cleanup(func() { require.NoError(t, again.Close()) })
 	require.NoError(t, again.Register(FileName{Kind: KindSegment, ID: 2}))
 	got, err := again.ReadAt(2, 0, int64(len(f2)))

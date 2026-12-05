@@ -65,7 +65,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 ---
 
 ## G1 — Recovery correctness (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `fix/recovery-correctness`
 - **Goal:** Recovery decides from the bytes, never loses an acknowledged record and never trusts a file it did not fsync. Fixes midterm bugs H1, H2, H3 and sabotage 13.
 - **Read first:** DD 2.2.1, 2.4, 2.7.2, 2.8.2, 3.3 (scenarios 5–6), 3.4 ("Додатково"); ARCHITECTURE §3.1, §5.4, §6 (sealing), §13 (shared helpers, `reopen()` checks).

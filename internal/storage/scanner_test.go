@@ -36,12 +36,12 @@ func scanAll(tb testing.TB, sc *Scanner) ([]scanned, error) {
 }
 
 // encodeAll encodes recs back to back and returns the bytes and offsets.
-func encodeAll(tb testing.TB, lim Limits, recs ...Record) ([]byte, []int64) {
+func encodeAll(tb testing.TB, recs ...Record) ([]byte, []int64) {
 	tb.Helper()
 	var file []byte
 	offs := make([]int64, 0, len(recs))
 	for _, r := range recs {
-		frame, err := Encode(r, lim)
+		frame, err := Encode(r)
 		require.NoError(tb, err)
 		offs = append(offs, int64(len(file)))
 		file = append(file, frame...)
@@ -106,8 +106,8 @@ func TestScanner_EmptyFile(t *testing.T) {
 
 func TestScanner_OneRecord(t *testing.T) {
 	t.Parallel()
-	file, offs := encodeAll(t, testLimits, samplePut)
-	got, sc, err := scanBytes(t, file, ScanOptions{Limits: testLimits})
+	file, offs := encodeAll(t, samplePut)
+	got, sc, err := scanBytes(t, file, ScanOptions{})
 	require.NoError(t, err)
 	requireRecords(t, []Record{samplePut}, offs, got)
 	assert.Equal(t, int64(HeaderSize+len(samplePut.Key)), got[0].valOff)
@@ -117,13 +117,13 @@ func TestScanner_OneRecord(t *testing.T) {
 func TestScanner_ManyRecords(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	file, offs := encodeAll(t, testLimits, recs...)
+	file, offs := encodeAll(t, recs...)
 	// Sizes around a header and a record hit every way a record can straddle
 	// the buffer.
-	for _, chunk := range []int{1, HeaderSize - 1, HeaderSize, 30, int(testLimits.MaxRecordSize()), 0} {
+	for _, chunk := range []int{1, HeaderSize - 1, HeaderSize, 30, HeaderSize + testMaxKeySize + testMaxValueSize, 0} {
 		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
 			t.Parallel()
-			got, sc, err := scanBytes(t, file, ScanOptions{Limits: testLimits, ChunkSize: chunk})
+			got, sc, err := scanBytes(t, file, ScanOptions{ChunkSize: chunk})
 			require.NoError(t, err)
 			requireRecords(t, recs, offs, got)
 			assert.Equal(t, int64(len(file)), sc.Offset())
@@ -135,9 +135,9 @@ func TestScanner_ManyRecords(t *testing.T) {
 // first, so the offset must be the end of that good prefix.
 func TestScanner_Corruption(t *testing.T) {
 	t.Parallel()
-	good, _ := encodeAll(t, testLimits, sampleRecords()[:2]...)
+	good, _ := encodeAll(t, sampleRecords()[:2]...)
 	bad := int64(len(good))
-	third, err := Encode(samplePut, testLimits)
+	third, err := Encode(samplePut)
 	require.NoError(t, err)
 
 	cases := []struct {
@@ -149,8 +149,10 @@ func TestScanner_Corruption(t *testing.T) {
 		{"header cut to one byte", third[:1], violShortHeader},
 		{"payload cut short", third[:len(third)-1], violShortPayload},
 		{"header only", third[:HeaderSize], violShortPayload},
-		{"oversized key length", rawFrame(byte(TypePut), testLimits.MaxKeySize+1, 0, nil, true), violKeyTooLarge},
-		{"oversized value length", rawFrame(byte(TypePut), 1, math.MaxUint32, []byte("k"), true), violValueTooLarge},
+		// No size limit applies on read (DD 2.2.1): a huge length is caught
+		// because the file is too short to hold it.
+		{"key length past end of file", rawFrame(byte(TypePut), testMaxKeySize+1, 0, nil, true), violShortPayload},
+		{"4 GiB value length", rawFrame(byte(TypePut), 1, math.MaxUint32, []byte("k"), true), violShortPayload},
 		{"empty key", rawFrame(byte(TypePut), 0, 0, nil, true), violEmptyKey},
 		{"unknown type", rawFrame(9, 1, 0, []byte("k"), true), violUnknownType},
 		{"zero type", rawFrame(0, 1, 0, []byte("k"), true), violUnknownType},
@@ -162,7 +164,7 @@ func TestScanner_Corruption(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			file := append(bytes.Clone(good), tc.tail...)
-			got, sc, err := scanBytes(t, file, ScanOptions{Limits: testLimits})
+			got, sc, err := scanBytes(t, file, ScanOptions{})
 			assert.Len(t, got, 2, "records before the bad one are still yielded")
 			requireScanStop(t, err, bad, tc.rule)
 			assert.Equal(t, bad, sc.Offset())
@@ -177,11 +179,11 @@ func TestScanner_Corruption(t *testing.T) {
 func TestScanner_CRCMismatchMidFile(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	file, offs := encodeAll(t, testLimits, recs...)
+	file, offs := encodeAll(t, recs...)
 	// Last value byte of record 2: only the CRC can catch it.
 	file[offs[3]-1] ^= 0x01
 
-	got, sc, err := scanBytes(t, file, ScanOptions{Limits: testLimits})
+	got, sc, err := scanBytes(t, file, ScanOptions{})
 	requireRecords(t, recs[:2], offs[:2], got)
 	requireScanStop(t, err, offs[2], violChecksum)
 	assert.Equal(t, offs[2], sc.Offset())
@@ -205,8 +207,9 @@ func (c *countingReader) ReadAt(p []byte, off int64) (int, error) {
 	return c.r.ReadAt(p, off)
 }
 
-// TestScanner_OversizedLengthDoesNotAllocate (invariant 10): a 4 GiB length
-// claim is rejected from the header alone, with no read or allocation.
+// TestScanner_OversizedLengthDoesNotAllocate (DD 2.2.1): a 4 GiB length claim
+// is rejected against the bytes left in the file, with no read or allocation
+// beyond the header chunk.
 func TestScanner_OversizedLengthDoesNotAllocate(t *testing.T) {
 	t.Parallel()
 	file := rawFrame(byte(TypePut), 1, math.MaxUint32, []byte("k"), true)
@@ -216,7 +219,7 @@ func TestScanner_OversizedLengthDoesNotAllocate(t *testing.T) {
 	sc := NewScanner(cr, int64(len(file)), ScanOptions{ChunkSize: chunk})
 
 	require.False(t, sc.Next())
-	requireScanStop(t, sc.Err(), 0, violValueTooLarge)
+	requireScanStop(t, sc.Err(), 0, violShortPayload)
 	assert.LessOrEqual(t, cr.maxRead, chunk)
 	assert.LessOrEqual(t, cap(sc.buf), chunk)
 }
@@ -229,12 +232,12 @@ func TestScanner_ReadsInBoundedChunks(t *testing.T) {
 		recs = append(recs, Record{Timestamp: uint64(i), Type: TypePut,
 			Key: fmt.Appendf(nil, "key-%03d", i), Value: bytes.Repeat([]byte{byte(i)}, i%65)})
 	}
-	file, offs := encodeAll(t, testLimits, recs...)
+	file, offs := encodeAll(t, recs...)
 	const chunk = 256
 	require.Greater(t, len(file), 20*chunk)
 
 	cr := &countingReader{r: bytes.NewReader(file)}
-	sc := NewScanner(cr, int64(len(file)), ScanOptions{Limits: testLimits, ChunkSize: chunk})
+	sc := NewScanner(cr, int64(len(file)), ScanOptions{ChunkSize: chunk})
 	got, err := scanAll(t, sc)
 	require.NoError(t, err)
 	requireRecords(t, recs, offs, got)
@@ -246,11 +249,13 @@ func TestScanner_ReadsInBoundedChunks(t *testing.T) {
 }
 
 // TestScanner_RecordLargerThanChunk: such a record is read in one exact ReadAt.
+// Its 2 MiB value is above the engine's default Put limit, which a scan
+// ignores (DD 2.2.1, DD 2.8.2).
 func TestScanner_RecordLargerThanChunk(t *testing.T) {
 	t.Parallel()
-	big := Record{Type: TypePut, Key: []byte("big"), Value: bytes.Repeat([]byte("v"), int(DefaultMaxValueSize))}
+	big := Record{Type: TypePut, Key: []byte("big"), Value: bytes.Repeat([]byte("v"), 2<<20)}
 	recs := []Record{samplePut, big, sampleDel}
-	file, offs := encodeAll(t, DefaultLimits(), recs...)
+	file, offs := encodeAll(t, recs...)
 
 	cr := &countingReader{r: bytes.NewReader(file)}
 	sc := NewScanner(cr, int64(len(file)), ScanOptions{ChunkSize: 1024})
@@ -267,8 +272,8 @@ func TestScanner_RecordLargerThanChunk(t *testing.T) {
 // and its slices can't overwrite each other.
 func TestScanner_RecordAliasesBuffer(t *testing.T) {
 	t.Parallel()
-	file, _ := encodeAll(t, testLimits, samplePut)
-	sc := NewScanner(bytes.NewReader(file), int64(len(file)), ScanOptions{Limits: testLimits})
+	file, _ := encodeAll(t, samplePut)
+	sc := NewScanner(bytes.NewReader(file), int64(len(file)), ScanOptions{})
 	require.True(t, sc.Next())
 	r := sc.Record()
 	assert.Equal(t, len(r.Key), cap(r.Key), "key capped so appending cannot clobber the value")
@@ -279,8 +284,8 @@ func TestScanner_RecordAliasesBuffer(t *testing.T) {
 func TestScanner_SizeBoundsTheScan(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	file, offs := encodeAll(t, testLimits, recs...)
-	sc := NewScanner(bytes.NewReader(file), offs[2], ScanOptions{Limits: testLimits})
+	file, offs := encodeAll(t, recs...)
+	sc := NewScanner(bytes.NewReader(file), offs[2], ScanOptions{})
 	got, err := scanAll(t, sc)
 	require.NoError(t, err)
 	requireRecords(t, recs[:2], offs[:2], got)
@@ -291,16 +296,16 @@ func TestScanner_SizeBoundsTheScan(t *testing.T) {
 func TestScanner_FileShorterThanSize(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	file, offs := encodeAll(t, testLimits, recs...)
+	file, offs := encodeAll(t, recs...)
 	// Record 2 has a 64-byte value; cut just past its key.
 	cut := file[:ValueOffset(offs[2], len(recs[2].Key))+1]
-	sc := NewScanner(bytes.NewReader(cut), int64(len(file)), ScanOptions{Limits: testLimits})
+	sc := NewScanner(bytes.NewReader(cut), int64(len(file)), ScanOptions{})
 	got, err := scanAll(t, sc)
 	requireRecords(t, recs[:2], offs[:2], got)
 	requireScanStop(t, err, offs[2], violShortPayload)
 
 	// Cut inside the header of record 2 this time.
-	sc = NewScanner(bytes.NewReader(file[:offs[2]+3]), int64(len(file)), ScanOptions{Limits: testLimits, ChunkSize: 1})
+	sc = NewScanner(bytes.NewReader(file[:offs[2]+3]), int64(len(file)), ScanOptions{ChunkSize: 1})
 	got, err = scanAll(t, sc)
 	requireRecords(t, recs[:2], offs[:2], got)
 	requireScanStop(t, err, offs[2], violShortHeader)
@@ -341,8 +346,8 @@ func (s shortReader) ReadAt(p []byte, off int64) (int, error) {
 // recovery truncate good data.
 func TestScanner_ShortReadWithoutErrorIsNotCorruption(t *testing.T) {
 	t.Parallel()
-	file, _ := encodeAll(t, testLimits, sampleRecords()...)
-	sc := NewScanner(shortReader{data: file, limit: 10}, int64(len(file)), ScanOptions{Limits: testLimits})
+	file, _ := encodeAll(t, sampleRecords()...)
+	sc := NewScanner(shortReader{data: file, limit: 10}, int64(len(file)), ScanOptions{})
 	require.False(t, sc.Next())
 	var se *ScanError
 	require.ErrorAs(t, sc.Err(), &se)
@@ -354,8 +359,8 @@ func TestScanner_ShortReadWithoutErrorIsNotCorruption(t *testing.T) {
 func TestScanner_AcceptsEOFWithFullRead(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	file, offs := encodeAll(t, testLimits, recs...)
-	sc := NewScanner(eofReader{data: file}, int64(len(file)), ScanOptions{Limits: testLimits, ChunkSize: 16})
+	file, offs := encodeAll(t, recs...)
+	sc := NewScanner(eofReader{data: file}, int64(len(file)), ScanOptions{ChunkSize: 16})
 	got, err := scanAll(t, sc)
 	require.NoError(t, err)
 	requireRecords(t, recs, offs, got)
@@ -370,27 +375,27 @@ func TestScanner_RandomLog(t *testing.T) {
 		n := rng.IntN(40)
 		recs := make([]Record, n)
 		for i := range recs {
-			key := make([]byte, 1+rng.IntN(int(testLimits.MaxKeySize)))
+			key := make([]byte, 1+rng.IntN(testMaxKeySize))
 			for j := range key {
 				key[j] = byte(rng.Uint32())
 			}
 			recs[i] = Record{Timestamp: rng.Uint64(), Type: TypeDelete, Key: key}
 			if rng.IntN(4) != 0 {
-				value := make([]byte, rng.IntN(int(testLimits.MaxValueSize)+1))
+				value := make([]byte, rng.IntN(testMaxValueSize+1))
 				for j := range value {
 					value[j] = byte(rng.Uint32())
 				}
 				recs[i].Type, recs[i].Value = TypePut, value
 			}
 		}
-		file, offs := encodeAll(t, testLimits, recs...)
+		file, offs := encodeAll(t, recs...)
 		size := int64(len(file))
 		if rng.IntN(2) == 0 {
 			size = rng.Int64N(size + 1)
 		}
 		chunk := 1 + rng.IntN(200)
 
-		sc := NewScanner(bytes.NewReader(file), size, ScanOptions{Limits: testLimits, ChunkSize: chunk})
+		sc := NewScanner(bytes.NewReader(file), size, ScanOptions{ChunkSize: chunk})
 		got, err := scanAll(t, sc)
 
 		// The expected result: every record that fits wholly below size.
@@ -417,7 +422,7 @@ func TestScanner_RandomLog(t *testing.T) {
 func TestScanner_StoreSegmentOnDisk(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	s := NewStore(vfs.OSFS{}, dir, StoreOptions{Limits: testLimits})
+	s := NewStore(vfs.OSFS{}, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	require.NoError(t, s.CreateActive(1))
 
@@ -427,7 +432,7 @@ func TestScanner_StoreSegmentOnDisk(t *testing.T) {
 		if i == len(recs) {
 			require.NoError(t, s.Roll(2))
 		}
-		frame, err := Encode(r, testLimits)
+		frame, err := Encode(r)
 		require.NoError(t, err)
 		id, off, err := s.Append(frame)
 		require.NoError(t, err)
@@ -441,7 +446,7 @@ func TestScanner_StoreSegmentOnDisk(t *testing.T) {
 		size, err := f.Size()
 		require.NoError(t, err)
 
-		got, err := scanAll(t, NewScanner(f, size, ScanOptions{Limits: testLimits, ChunkSize: 40}))
+		got, err := scanAll(t, NewScanner(f, size, ScanOptions{ChunkSize: 40}))
 		require.NoError(t, err)
 		require.NoError(t, f.Close())
 		requireRecords(t, recs, offsByID[id], got)
@@ -462,9 +467,9 @@ func TestScanner_StoreSegmentOnDisk(t *testing.T) {
 // TestScanner_ErrorMessageNamesOffset makes the stop offset visible in logs.
 func TestScanner_ErrorMessageNamesOffset(t *testing.T) {
 	t.Parallel()
-	file, offs := encodeAll(t, testLimits, sampleRecords()...)
+	file, offs := encodeAll(t, sampleRecords()...)
 	binary.LittleEndian.PutUint32(file[offs[1]:], 0) // break record 1's CRC
-	_, _, err := scanBytes(t, file, ScanOptions{Limits: testLimits})
+	_, _, err := scanBytes(t, file, ScanOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("offset %d", offs[1]))
 }

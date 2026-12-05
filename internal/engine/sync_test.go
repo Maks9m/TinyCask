@@ -51,7 +51,7 @@ func TestSync_PolicyString(t *testing.T) {
 
 func TestSync_AlwaysSyncsBeforeReturning(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.Sync = SyncAlways
 	e := openTest(t, fsys, opts)
 
@@ -65,7 +65,7 @@ func TestSync_AlwaysSyncsBeforeReturning(t *testing.T) {
 
 func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.Sync = SyncAlways
 	e := openTest(t, fsys, opts)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))
@@ -88,7 +88,7 @@ func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 
 func TestSync_NeverSyncsOnlyOnRollAndClose(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.Sync = SyncNever
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -110,7 +110,7 @@ func TestSync_NeverSyncsOnlyOnRollAndClose(t *testing.T) {
 func TestSync_IntervalTickerSyncsActiveSegment(t *testing.T) {
 	fsys := simfs.New()
 	tk := newManualTicker()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	tk.install(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -135,7 +135,7 @@ func TestSync_IntervalTickerSyncsActiveSegment(t *testing.T) {
 func TestSync_IntervalSyncRunsOutsideWriterLock(t *testing.T) {
 	fsys := newGateFS()
 	tk := newManualTicker()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	tk.install(&opts)
 	e := openTest(t, fsys, opts)
 	require.NoError(t, e.Put([]byte("a"), []byte("1")))
@@ -162,7 +162,7 @@ func TestSync_IntervalFailedSyncMakesReadOnly(t *testing.T) {
 	fsys := simfs.New()
 	tk := newManualTicker()
 	var logs bytes.Buffer
-	opts := testOptions()
+	opts := testOptions(limits{})
 	tk.install(&opts)
 	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	e := openTest(t, fsys, opts)
@@ -185,7 +185,7 @@ func TestSync_IntervalFailedSyncMakesReadOnly(t *testing.T) {
 func TestSync_IntervalBoundsPowerLoss(t *testing.T) {
 	fsys := simfs.New()
 	tk := newManualTicker()
-	opts := testOptions()
+	opts := testOptions(limits{})
 	tk.install(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -204,13 +204,13 @@ func TestSync_IntervalBoundsPowerLoss(t *testing.T) {
 	for i := 5; i < 10; i++ {
 		h.gone[numKey(i)] = true
 	}
-	h.check(t, reopen(t, fsys, testDir, opts))
+	h.check(t, reopen(t, fsys, fsys, testDir, opts))
 }
 
 func TestSync_AlwaysOnOSFS(t *testing.T) {
 	fsys := vfs.OSFS{}
 	dir := filepath.Join(t.TempDir(), "data")
-	opts := testOptions()
+	opts := testOptions(limits{})
 	opts.Sync = SyncAlways
 	e, err := Open(fsys, dir, opts)
 	require.NoError(t, err)
@@ -221,7 +221,7 @@ func TestSync_AlwaysOnOSFS(t *testing.T) {
 	h.del(t, e, numKey(4))
 	require.NoError(t, e.Close())
 
-	h.check(t, reopen(t, fsys, dir, opts))
+	h.check(t, reopen(t, fsys, nil, dir, opts))
 }
 
 // manualTicker is an interval ticker the test drives by hand.

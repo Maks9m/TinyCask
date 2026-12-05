@@ -169,6 +169,24 @@ func TestFault_StoreRoll(t *testing.T) {
 		requireReadable(t, s, 1, 0, frame)
 	})
 
+	// DD 2.7.2: cur is sealed (synced) before install. If another Roll wins
+	// the race during that sync, install refuses; cur is then sealed but no
+	// longer the active segment, so the store must refuse writes.
+	t.Run("another roll wins during the seal", func(t *testing.T) {
+		t.Parallel()
+		s, ffs, dir := newTestStore(t)
+		require.NoError(t, s.CreateActive(1))
+		ffs.onNext(opSync, func(string) { assert.NoError(t, s.Roll(3)) })
+
+		err := s.Roll(2)
+		require.ErrorIs(t, err, ErrSegmentOrder)
+		require.ErrorIs(t, err, ErrSegmentDamaged)
+		id, _, _ := s.Active()
+		assert.Equal(t, uint32(3), id, "the winner stays active")
+		assert.Equal(t, []string{SegmentName(1), SegmentName(3)}, listDir(t, dir), "the losing next segment is removed")
+		requireDamaged(t, s, ffs)
+	})
+
 	t.Run("directory sync fails", func(t *testing.T) {
 		t.Parallel()
 		s, ffs, _ := newTestStore(t)
@@ -258,6 +276,23 @@ func TestFault_StoreRegister(t *testing.T) {
 		require.ErrorIs(t, err, ErrSegmentNotFound)
 		require.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 3}))
 		requireReadable(t, s, 3, 0, frame)
+	})
+
+	// DD 2.7.2: a file is sealed only after a successful fsync. A failed
+	// one is fatal for writes and leaves the file out of the set.
+	t.Run("sync fails", func(t *testing.T) {
+		t.Parallel()
+		s, ffs, frame := newWithFile(t, 3)
+		require.NoError(t, s.CreateActive(4))
+		ffs.arm(opSync, fault{err: errInjected})
+		mark := len(ffs.ops())
+		err := s.Register(FileName{Kind: KindSegment, ID: 3})
+		require.ErrorIs(t, err, errInjected)
+		require.ErrorIs(t, err, ErrSegmentDamaged)
+		assert.Contains(t, opsSince(ffs, mark), "close "+SegmentName(3), "the handle is released")
+		_, err = s.ReadAt(3, 0, int64(len(frame)))
+		require.ErrorIs(t, err, ErrSegmentNotFound)
+		requireDamaged(t, s, ffs)
 	})
 
 	t.Run("a lower active segment appears during open", func(t *testing.T) {

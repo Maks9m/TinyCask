@@ -45,7 +45,9 @@ func (e *Engine) recover(fsys vfs.FS) error {
 	}
 	plan, err := planRecovery(names)
 	if err != nil {
-		return fmt.Errorf("engine: recover %s: %w", e.dir, err)
+		// A malformed data-file name means the directory can't be trusted:
+		// translate makes it ErrCorrupt (DD 2.1).
+		return translate(fmt.Errorf("engine: recover %s: %w", e.dir, err))
 	}
 
 	var cut *tailCut
@@ -127,39 +129,64 @@ func planRecovery(names []string) (recoveryPlan, error) {
 	return plan, nil
 }
 
-// replayFile scans one file into KeyDir and liveBytes (read-only).
+// replayFile scans one file into KeyDir and liveBytes. It changes nothing on
+// disk: a cut is only planned.
 //
-// Corruption in the last file is a torn tail: earlier records count and a
-// tailCut is returned (invariant 9). Elsewhere it is ErrCorrupt with file and
-// offset. An I/O error says nothing about the bytes, so it fails without a cut.
+// An early stop is classified by the bytes (DD 2.4.4): a torn tail in the
+// last file, if that file is a seg_, becomes a planned tailCut; any other
+// stop is ErrCorrupt naming the file and offset. An I/O error says nothing
+// about the bytes, so it fails without a verdict.
 func (e *Engine) replayFile(fsys vfs.FS, name storage.FileName, last bool) (*tailCut, error) {
 	path := filepath.Join(e.dir, name.String())
 	f, err := fsys.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("engine: recover: open %s: %w", path, err)
 	}
-	size, scanErr := f.Size()
-	var sc *storage.Scanner
-	if scanErr == nil {
-		sc = storage.NewScanner(f, size, storage.ScanOptions{Limits: e.limits})
-		scanErr = e.replayRecords(sc, name.ID)
-	}
-	// Read-only handle: a failed Close loses nothing, but still report it.
+	cut, err := e.scanAndClassify(f, path, name, last)
+	// Handle opened only for reading: a failed Close loses nothing, but
+	// still report it.
 	if cerr := f.Close(); cerr != nil {
-		return nil, errors.Join(scanErr, fmt.Errorf("engine: recover: close %s: %w", path, cerr))
+		return nil, errors.Join(err, fmt.Errorf("engine: recover: close %s: %w", path, cerr))
 	}
-	switch {
-	case scanErr == nil:
+	return cut, err
+}
+
+// scanAndClassify replays f and, on an early stop, decides whether it is a
+// cuttable torn tail. f stays open for ClassifyStop.
+func (e *Engine) scanAndClassify(f vfs.File, path string, name storage.FileName, last bool) (*tailCut, error) {
+	size, err := f.Size()
+	if err != nil {
+		return nil, fmt.Errorf("engine: recover: size of %s: %w", path, err)
+	}
+	sc := storage.NewScanner(f, size, storage.ScanOptions{})
+	scanErr := e.replayRecords(sc, name.ID)
+	if scanErr == nil {
 		return nil, nil
-	case sc == nil:
-		return nil, fmt.Errorf("engine: recover: size of %s: %w", path, scanErr)
-	case !errors.Is(scanErr, storage.ErrCorrupt):
+	}
+	if !errors.Is(scanErr, storage.ErrCorrupt) {
 		return nil, fmt.Errorf("engine: recover: scan %s: %w", path, scanErr)
-	case last:
-		return &tailCut{name: name, offset: sc.Offset(), size: size}, nil
+	}
+	stop := sc.Offset()
+	class, err := storage.ClassifyStop(f, stop, size)
+	if err != nil {
+		return nil, fmt.Errorf("engine: recover: classify stop in %s at offset %d: %w", path, stop, err)
+	}
+	if class == storage.TornTail && last && name.Kind == storage.KindSegment {
+		return &tailCut{name: name, offset: stop, size: size}, nil
+	}
+	return nil, translate(fmt.Errorf("engine: recover: file %s is corrupt at offset %d (%s): %w",
+		path, stop, corruptReason(class, last, name), scanErr))
+}
+
+// corruptReason says why an early stop cannot be cut (DD 2.4.4).
+func corruptReason(class storage.StopClass, last bool, name storage.FileName) string {
+	switch {
+	case class == storage.Damaged:
+		return "a valid record follows the bad bytes"
+	case !last:
+		return "torn tail in a file that is not the newest"
 	default:
-		return nil, translate(fmt.Errorf("engine: recover: file %s is corrupt at offset %d: %w",
-			path, sc.Offset(), scanErr))
+		return "torn tail in a " + name.Kind.String() + " file, which is synced before use"
 	}
 }
 

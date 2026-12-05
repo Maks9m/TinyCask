@@ -65,5 +65,6 @@ func errorMap() []errorMapping {
 		{vfs.ErrNoSpace, ErrNoSpace},
 		{vfs.ErrLocked, ErrLocked},
 		{storage.ErrCorrupt, ErrCorrupt},
+		{storage.ErrBadFileName, ErrCorrupt},
 	}
 }
