@@ -104,7 +104,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=20 -run 'Classify|Recover|Reopen|Invariant' ./internal/storage/ ./internal/engine/`
 
 ## G2 — Simulator crash model and one fault injector (2.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/simfs-crash-model`
 - **Goal:** The simulator can produce every failure DD 3.3 lists, one injector reaches every fault point, and crash tests chain a second failure.
 - **Read first:** DD 3.3, 3.5 (fault points); ARCHITECTURE §11, §13.

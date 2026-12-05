@@ -285,29 +285,51 @@ func requireOpenCorrupt(tb testing.TB, fsys vfs.FS, file string, offset int64) s
 	return err.Error()
 }
 
-// TestCrash_RestartThenPowerLossKeepsReplayedFile is basic DD 3.3 scenario 4:
-// a Put acknowledged under sync=interval survives a process crash before the
-// tick; recovery must then fsync the replayed file before taking writes
-// (DD 2.4.5, DD 2.7.2), or a later power loss would drop the key even after
-// a clean Close (midterm bug H3).
-func TestCrash_RestartThenPowerLossKeepsReplayedFile(t *testing.T) {
-	fsys := simfs.New()
-	opts := testOptions(limits{}) // sync=interval with a ticker that never fires
-	e, err := Open(fsys, testDir, opts)
-	require.NoError(t, err)
-	require.NoError(t, e.Put([]byte("k"), []byte("acknowledged")))
+// TestCrash_RestartThenPowerLoss is DD 3.3 scenario 4 in full, a chained
+// failure: under sync=interval a Put is acknowledged, the process crashes
+// before any tick, the engine restarts and serves the key, runs a few ticks,
+// closes cleanly, and then the power fails. The key must survive both loss
+// modes: recovery fsyncs the replayed file before taking writes (DD 2.4.5,
+// DD 2.7.2), or the power loss would drop it (midterm bug H3).
+func TestCrash_RestartThenPowerLoss(t *testing.T) {
+	losses := []struct {
+		name string
+		mode func(tb testing.TB) simfs.RestartMode
+	}{
+		{"lose every unsynced byte", func(testing.TB) simfs.RestartMode { return simfs.LoseUnsynced }},
+		{"keep a random unsynced prefix", func(tb testing.TB) simfs.RestartMode {
+			return simfs.KeepUnsyncedPrefix(testRand(tb))
+		}},
+	}
+	for _, loss := range losses {
+		t.Run(loss.name, func(t *testing.T) {
+			fsys := simfs.New()
+			opts := testOptions(limits{}) // sync=interval with a ticker that never fires
+			e, err := Open(fsys, testDir, opts)
+			require.NoError(t, err)
+			h := newHistory()
+			h.put(t, e, "k", "acknowledged")
+			h.put(t, e, "j", "also acknowledged")
+			h.del(t, e, "j")
 
-	fsys.Crash() // process crash before any tick: seg_1 was never synced
-	fsys.Restart()
-	require.Error(t, e.Close(), "every handle died in the crash")
+			fsys.Crash() // process crash before any tick: seg_1 was never synced
+			fsys.Restart(simfs.KeepAll)
+			require.Error(t, e.Close(), "every handle died in the crash")
 
-	e = reopen(t, fsys, fsys, testDir, opts)
-	assertValue(t, e, "k", "acknowledged")
-	require.NoError(t, e.Close())
+			tk := newManualTicker()
+			afterCrash := testOptions(limits{})
+			tk.install(&afterCrash)
+			e = reopen(t, fsys, fsys, testDir, afterCrash)
+			h.check(t, e)
+			h.put(t, e, "after", "restart")
+			tk.tick()
+			tk.tick()
+			require.NoError(t, e.Close())
 
-	fsys.Restart(simfs.LoseUnsynced)
-	e = reopen(t, fsys, fsys, testDir, opts)
-	assertValue(t, e, "k", "acknowledged")
+			fsys.Restart(loss.mode(t))
+			h.check(t, reopen(t, fsys, fsys, testDir, opts))
+		})
+	}
 }
 
 // TestRecover_CorruptLowerFileFailsOpen: a torn tail is allowed only in the
@@ -372,28 +394,28 @@ func TestRecover_DuplicateFileIDFailsOpen(t *testing.T) {
 func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 	tests := []struct {
 		name string
-		op   fsOp
+		op   simfs.Op
 		// untouched: the fault hits while scanning, before any change.
 		untouched bool
 	}{
-		{"open during scan", opOpen, true},
-		{"read during scan", opRead, true},
-		{"remove tmp", opRemove, false},
-		{"sync directory after remove", opSyncDir, false},
-		{"truncate torn tail", opTruncate, false},
-		{"sync repaired tail", opSync, false},
+		{"open during scan", simfs.OpOpen, true},
+		{"read during scan", simfs.OpReadAt, true},
+		{"remove tmp", simfs.OpRemove, false},
+		{"sync directory after remove", simfs.OpSyncDir, false},
+		{"truncate torn tail", simfs.OpTruncate, false},
+		{"sync repaired tail", simfs.OpSync, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fsys := newFaultFS()
+			fsys := simfs.New()
 			h, last, goodSize := buildMultiSegment(t, fsys, testDir)
 			appendBytes(t, fsys, testDir, last, []byte("torn tail bytes"))
 			writeDataFile(t, fsys, testDir, tmp(99).String(), false, putRec("x", "unfinished"))
 			before := snapshot(t, fsys, testDir)
 
-			fsys.arm(tc.op, fault{err: errInjected})
+			fsys.FailNth(tc.op, 1, nil)
 			_, err := Open(fsys, testDir, testOptions(limits{}))
-			require.ErrorIs(t, err, errInjected)
+			require.ErrorIs(t, err, simfs.ErrInjected)
 			require.NotErrorIs(t, err, ErrCorrupt, "an I/O error is not corruption")
 			requireLockFree(t, fsys, testDir)
 			if tc.untouched {
@@ -401,7 +423,7 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 			}
 
 			// The fault fired once; a clean restart recovers everything.
-			e := reopen(t, fsys, fsys.sim, testDir, testOptions(limits{}))
+			e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 			h.check(t, e)
 			assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last))
 			assert.NotContains(t, mustList(t, fsys, testDir), tmp(99).String())
@@ -416,20 +438,21 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 // fail with the I/O error, not ErrCorrupt, change nothing, and the next Open
 // must cut the tail (DD 2.4.5).
 func TestFault_RecoverClassifyReadFails(t *testing.T) {
-	fsys := newFaultFS()
+	fsys := simfs.New()
 	h, last, goodSize := buildMultiSegment(t, fsys, testDir)
 	// Longer than a header, or the classifier has nothing to read.
 	appendBytes(t, fsys, testDir, last, []byte(strings.Repeat("t", 3*storage.HeaderSize)))
 	before := snapshot(t, fsys, testDir)
 
-	fsys.arm(opRead, fault{err: errInjected, after: len(dataFiles(t, fsys, testDir))})
+	// Let one scan read per file through; the next read is the classifier's.
+	fsys.FailNth(simfs.OpReadAt, len(dataFiles(t, fsys, testDir))+1, nil)
 	_, err := Open(fsys, testDir, testOptions(limits{}))
-	require.ErrorIs(t, err, errInjected)
+	require.ErrorIs(t, err, simfs.ErrInjected)
 	require.NotErrorIs(t, err, ErrCorrupt, "an I/O error is not corruption")
 	requireLockFree(t, fsys, testDir)
 	assert.Equal(t, before, snapshot(t, fsys, testDir), "nothing changes before every file is classified")
 
-	e := reopen(t, fsys, fsys.sim, testDir, testOptions(limits{}))
+	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	h.check(t, e)
 	assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last), "the torn tail is cut by the next Open")
 }

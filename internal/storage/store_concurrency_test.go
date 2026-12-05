@@ -138,6 +138,6 @@ func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 		assert.Equal(t, a.frame, got)
 	}
 	assert.Equal(t, end, s.DiskBytes())
-	assert.Equal(t, end, diskSize(t, segPath(dir, activeID)))
-	assert.Equal(t, []string{SegmentName(activeID)}, listDir(t, dir))
+	assert.Equal(t, end, diskSize(t, vfs.OSFS{}, segPath(dir, activeID)))
+	assert.Equal(t, []string{SegmentName(activeID)}, listDir(t, vfs.OSFS{}, dir))
 }

@@ -58,6 +58,11 @@ func RunFSTests(t *testing.T, newFS func(t testing.TB) vfs.FS) {
 		{"SyncDir_MissingFails", testSyncDirMissing},
 		{"Lock_IsExclusive", testLockExclusive},
 		{"Lock_MissingDirFails", testLockMissingDir},
+		// The four promises of the vfs.FS doc comment (ARCHITECTURE §11).
+		{"Promise1_TruncateUndoesPartialWrite", testPromiseTruncateUndoesWrite},
+		{"Promise2_SizeCountsUnsyncedBytes", testPromiseSizeCountsUnsynced},
+		{"Promise3_NamespaceChangesVisibleBeforeSyncDir", testPromiseNamespaceBeforeSyncDir},
+		{"Promise4_NewDirectoryDurableAfterParentSync", testPromiseMkdirThenSyncParent},
 	}
 
 	for _, tc := range cases {

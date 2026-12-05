@@ -6,12 +6,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Maks9m/TinyCask/internal/vfs"
+	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
 // writeSegment writes recs to seg_1.data via a Store and returns offsets and size.
-func writeSegment(tb testing.TB, ffs *faultFS, dir string, recs []Record) ([]int64, int64) {
+func writeSegment(tb testing.TB, fsys vfs.FS, dir string, recs []Record) ([]int64, int64) {
 	tb.Helper()
-	s := NewStore(ffs, dir)
+	s := NewStore(fsys, dir)
 	require.NoError(tb, s.CreateActive(1))
 	var offs []int64
 	for _, r := range recs {
@@ -34,8 +37,7 @@ func TestFault_Scanner_ReadError(t *testing.T) {
 	for _, partial := range []int{0, 5, HeaderSize} {
 		t.Run(fmt.Sprintf("partial=%d", partial), func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			ffs := newFaultFS()
+			ffs, dir := newSimDir(t)
 			offs, size := writeSegment(t, ffs, dir, recs)
 
 			f, err := ffs.Open(segPath(dir, 1))
@@ -45,7 +47,7 @@ func TestFault_Scanner_ReadError(t *testing.T) {
 			// The first read (record 0's header) fails. Even a full header
 			// isn't trusted, since the error wasn't io.EOF.
 			sc := NewScanner(f, size, ScanOptions{ChunkSize: HeaderSize})
-			ffs.arm(opRead, fault{err: errInjected, n: partial})
+			ffs.FailNthPartial(simfs.OpReadAt, 1, errInjected, partial)
 			got, err := scanAll(t, sc)
 
 			assert.Empty(t, got)
@@ -64,8 +66,7 @@ func TestFault_Scanner_ReadError(t *testing.T) {
 func TestFault_Scanner_ReadErrorMidFile(t *testing.T) {
 	t.Parallel()
 	recs := sampleRecords()
-	dir := t.TempDir()
-	ffs := newFaultFS()
+	ffs, dir := newSimDir(t)
 	offs, size := writeSegment(t, ffs, dir, recs)
 
 	f, err := ffs.Open(segPath(dir, 1))
@@ -76,7 +77,7 @@ func TestFault_Scanner_ReadErrorMidFile(t *testing.T) {
 	sc := NewScanner(f, size, ScanOptions{ChunkSize: 1})
 	require.True(t, sc.Next())
 	require.True(t, sc.Next())
-	ffs.arm(opRead, fault{err: errInjected})
+	ffs.FailNth(simfs.OpReadAt, 1, errInjected)
 	require.False(t, sc.Next())
 
 	var se *ScanError
