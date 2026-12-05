@@ -1,7 +1,6 @@
 package compactor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,21 +14,30 @@ import (
 // tests wrap it to watch the batches.
 type Index interface {
 	Get(key []byte) (index.Entry, bool)
-	UpdateIfBatch(items []index.Swap, cond func(current index.Entry) bool) (int, error)
+	UpdateIfBatch(items []index.Swap, onSwap func(index.Swap)) (int, error)
 }
 
-// Job is one merge, prepared by the engine under its writer lock
-// (ARCHITECTURE §5.5 step 1): the output ID is reserved and every input is
-// sealed and below it.
+// Job is one merge of a window, prepared by the engine under its writer
+// lock (ARCHITECTURE §5.5 step 1): the output ID is reserved and every
+// input is sealed and below it.
 type Job struct {
 	Store *storage.Store
 	Index Index
-	// Output is M, the reserved ID of compact_<M>.data.
+	// Output is M, the reserved ID of compact_<Lo>_<Hi>_<M>.data.
 	Output uint32
-	// Inputs are all sealed files, ascending, every one below Output
-	// (DD 2.5.1). A merge never takes a subset: dropped tombstones would
-	// resurrect keys from the files left out.
+	// Interval is [Lo, Hi], the union of the inputs' intervals: the place
+	// the output takes in replay order (DD 2.1, Storage item 8).
+	Interval storage.Interval
+	// Inputs is the window: sealed files adjacent in replay order, listed
+	// in that order, every one below Output (DD 2.5.1). IDs need not
+	// ascend: an earlier output may have a higher ID than a later segment.
 	Inputs []uint32
+	// CleanPredecessors is true if no file before the window in replay
+	// order holds a stale PUT (DD 2.5). Then every older PUT of a deleted
+	// key is in the window and the window's tombstones can be dropped;
+	// otherwise a tombstone of a key absent from KeyDir is kept (DD 2.5.2).
+	// A full merge always has it.
+	CleanPredecessors bool
 	// ScanChunkSize is the scanner's read size; <= 0 means the default.
 	ScanChunkSize int
 
@@ -45,11 +53,20 @@ type Job struct {
 
 // Result says how far a merge got and what it moved.
 type Result struct {
-	// Copied is the number of live records written to the output.
+	// Copied is the number of live PUT records written to the output.
 	Copied int
+	// Tombstones is the number of tombstones kept in the output, and
+	// TombBytes their size: the output's Tomb counter (DD 2.5.2).
+	Tombstones int
+	TombBytes  int64
 	// Swapped is the number of KeyDir entries moved to the output. Keys
 	// rewritten or deleted during the merge are not (DD 2.5.5).
 	Swapped int
+	// SwappedFrom is, per input file ID, the size of the records whose
+	// KeyDir entries the swap moved to the output: the Live bytes the
+	// engine moves from that file to the output (DD 2.5.5, ARCHITECTURE §5.5
+	// step 7). Only swaps that applied count.
+	SwappedFrom map[uint32]int64
 	// Committed is true once compact_<M>.data exists and is durable: from
 	// then on it supersedes every input on disk (DD 2.4.2).
 	Committed bool
@@ -61,15 +78,19 @@ type Result struct {
 	InputBytes, OutputBytes int64
 }
 
-// Run merges job's inputs into compact_<M>.data (ARCHITECTURE §5.5 steps
-// 2–7). It holds no engine lock: Put, Delete and Get run alongside it.
+// Run merges job's window into compact_<Lo>_<Hi>_<M>.data (ARCHITECTURE
+// §5.5 steps 2–7). It holds no engine lock: Put, Delete and Get run
+// alongside it.
 //
-//  2. copy every live PUT record to compact_<M>.tmp, adding its hint entry;
-//  3. Sync, Rename to compact_<M>.data, SyncDir;
-//  4. write compact_<M>.hint the same way (DD 2.5.4);
+//  2. copy every live PUT, and every tombstone the window must keep, to
+//     the .tmp, adding hint entries (copyWindow; DD 2.5.2);
+//  3. Sync, Rename to .data, SyncDir; an empty output is committed too,
+//     since its name records that it supersedes the window;
+//  4. write the .hint the same way (DD 2.5.4);
 //  5. register the output as sealed file M;
-//  6. swap KeyDir in batches of at most index.MaxBatch, condition
-//     FileID < M, so writes made during the merge win;
+//  6. swap KeyDir in batches of at most index.MaxBatch, only where the
+//     entry is still exactly the copied record, so writes made during the
+//     merge win (DD 2.5.5);
 //  7. drop the inputs and their hints, and sync the directory.
 //
 // Failures (DD 2.5.7): before the commit, a canceled ctx or any error
@@ -85,12 +106,12 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("compactor: %w", err)
 	}
-	out, err := job.Store.CreateCompactOutput(job.Output)
+	out, err := job.Store.CreateCompactOutput(job.OutputName())
 	if err != nil {
 		return Result{}, fmt.Errorf("compactor: %w", err)
 	}
 	hint := &storage.HintWriter{}
-	res, pending, err := copyLive(ctx, job, out, hint)
+	res, pending, err := copyWindow(ctx, job, out, hint)
 	if err == nil {
 		runHook(job.AfterCopy)
 		if err = ctx.Err(); err != nil {
@@ -114,7 +135,7 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	if err = job.Store.Register(out.Name()); err != nil {
 		return res, fmt.Errorf("compactor: register %s: %w", out.Name(), err)
 	}
-	if res.Swapped, err = swap(job, pending); err != nil {
+	if res.Swapped, res.SwappedFrom, err = swap(job, pending); err != nil {
 		return res, err
 	}
 	runHook(job.AfterSwap)
@@ -124,118 +145,57 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	return res, nil
 }
 
+// OutputName is the file the merge commits, compact_<Lo>_<Hi>_<M>.data.
+func (job Job) OutputName() storage.FileName {
+	return storage.CompactFile(job.Interval, job.Output)
+}
+
 // check rejects a job that would break the merge rules (DD 2.5.1). The
 // engine builds jobs correctly, so a failure here is a bug.
 func (job Job) check() error {
 	if job.Store == nil || job.Index == nil {
 		return errors.New("compactor: job has no store or index")
 	}
-	for i, id := range job.Inputs {
+	if iv := job.Interval; iv.Lo > iv.Hi || iv.Hi >= job.Output {
+		return fmt.Errorf("compactor: interval %v of output %d breaks lo <= hi < id (DD 2.1)", iv, job.Output)
+	}
+	if len(job.Inputs) == 0 {
+		return errors.New("compactor: empty window")
+	}
+	seen := make(map[uint32]bool, len(job.Inputs))
+	for _, id := range job.Inputs {
 		if id >= job.Output {
 			return fmt.Errorf("compactor: input %d is not below output %d", id, job.Output)
 		}
-		if i > 0 && id <= job.Inputs[i-1] {
-			return fmt.Errorf("compactor: inputs are not ascending at %d", id)
+		if seen[id] {
+			return fmt.Errorf("compactor: input %d is in the window twice", id)
 		}
+		seen[id] = true
 	}
 	return nil
 }
 
-// copyLive scans the inputs in ascending ID order and appends every live
-// PUT record to out with one Write each. A record is live only if KeyDir
-// points at exactly its (FileID, ValueOffset) (DD 2.5.2); tombstones and
-// older versions are dropped. ctx is checked before every record. Every
-// copy gets a hint entry, in file order (DD 2.2.2).
-func copyLive(ctx context.Context, job Job, out *storage.CompactOutput, hint *storage.HintWriter) (Result, []index.Swap, error) {
-	var (
-		res     Result
-		pending []index.Swap
-	)
-	for _, id := range job.Inputs {
-		sc, size, err := job.Store.NewFileScanner(id, storage.ScanOptions{ChunkSize: job.ScanChunkSize})
-		if err != nil {
-			return res, nil, fmt.Errorf("compactor: scan file %d: %w", id, err)
-		}
-		res.InputBytes += size
-		for sc.Next() {
-			if err := ctx.Err(); err != nil {
-				return res, nil, fmt.Errorf("compactor: %w", err)
-			}
-			rec := sc.Record()
-			if rec.Type != storage.TypePut {
-				continue
-			}
-			cur, live := job.Index.Get(rec.Key)
-			if !live || cur.FileID != id || cur.ValueOffset != sc.ValueOffset() {
-				continue
-			}
-			swapItem, err := copyRecord(job.Output, out, rec, cur)
-			if err != nil {
-				return res, nil, err
-			}
-			if err := hint.Add(hintEntry(swapItem)); err != nil {
-				return res, nil, fmt.Errorf("compactor: hint: %w", err)
-			}
-			pending = append(pending, swapItem)
-			res.Copied++
-		}
-		if err := sc.Err(); err != nil {
-			return res, nil, fmt.Errorf("compactor: scan file %d: %w", id, err)
-		}
-	}
-	res.OutputBytes = out.Size()
-	return res, pending, nil
-}
-
-// copyRecord re-encodes rec (same bytes: the format is deterministic),
-// appends it and returns the swap that points its key at the copy.
-func copyRecord(output uint32, out *storage.CompactOutput, rec storage.Record, cur index.Entry) (index.Swap, error) {
-	frame, err := storage.Encode(rec)
-	if err != nil {
-		return index.Swap{}, fmt.Errorf("compactor: encode: %w", err)
-	}
-	off, err := out.Append(frame)
-	if err != nil {
-		return index.Swap{}, fmt.Errorf("compactor: %w", err)
-	}
-	return index.Swap{
-		// Clone: the record aliases the scanner's buffer.
-		Key: bytes.Clone(rec.Key),
-		Entry: index.Entry{
-			FileID:      output,
-			ValueSize:   cur.ValueSize,
-			ValueOffset: storage.ValueOffset(off, len(rec.Key)),
-			Timestamp:   rec.Timestamp,
-		},
-	}, nil
-}
-
-// hintEntry describes the copy a swap points at: the hint and the swap
-// carry the same entry, so a KeyDir built from the hint equals the one the
-// swap builds (DD 3.4, property 7).
-func hintEntry(s index.Swap) storage.HintEntry {
-	return storage.HintEntry{
-		Key:         s.Key,
-		Timestamp:   s.Entry.Timestamp,
-		ValueSize:   s.Entry.ValueSize,
-		ValueOffset: s.Entry.ValueOffset,
-	}
-}
-
 // swap points every copied key at the output, at most index.MaxBatch keys
-// per KeyDir lock (DD 2.5.5). A key whose entry is no longer below the
-// output was rewritten or deleted during the merge and keeps its state.
-func swap(job Job, pending []index.Swap) (int, error) {
-	cond := func(cur index.Entry) bool { return cur.FileID < job.Output }
+// per KeyDir lock (DD 2.5.5), and returns how many moved and their record
+// sizes per input file. A key whose entry is no longer exactly the copied
+// record was rewritten or deleted during the merge and keeps its state.
+// The condition must be the exact match: a step does not roll, so the
+// active segment's ID may be below the output's.
+func swap(job Job, pending []index.Swap) (int, map[uint32]int64, error) {
+	from := make(map[uint32]int64)
+	// Runs under KeyDir's write lock: arithmetic only.
+	onSwap := func(s index.Swap) {
+		from[s.From.FileID] += storage.RecordSize(len(s.Key), s.From.ValueSize)
+	}
 	swapped := 0
 	for start := 0; start < len(pending); start += index.MaxBatch {
-		n, err := job.Index.UpdateIfBatch(pending[start:min(start+index.MaxBatch, len(pending))], cond)
+		n, err := job.Index.UpdateIfBatch(pending[start:min(start+index.MaxBatch, len(pending))], onSwap)
 		if err != nil {
-			return swapped, fmt.Errorf("compactor: swap: %w", err)
+			return swapped, from, fmt.Errorf("compactor: swap: %w", err)
 		}
 		swapped += n
 	}
-	return swapped, nil
+	return swapped, from, nil
 }
 
 func runHook(hook func()) {

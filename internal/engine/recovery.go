@@ -1,35 +1,16 @@
 package engine
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
-	"math"
 	"path/filepath"
-	"slices"
 
 	"github.com/Maks9m/TinyCask/internal/index"
 	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs"
 )
 
-// recoveryPlan is decided from the directory listing alone, before any file
-// is opened or changed.
-type recoveryPlan struct {
-	// remove: every *.tmp, every file superseded by the highest
-	// compact_<M>.data, and every hint whose data file does not survive
-	// planning (DD 2.4.2). A hint rejected while replaying joins it.
-	remove []storage.FileName
-	// replay: the remaining data files, by ascending ID = write order
-	// (DD 2.4.3).
-	replay []storage.FileName
-	// hint is compact_<M>.hint of the surviving compact_<M>.data, or nil.
-	// Only the highest compaction output survives, so there is at most one.
-	hint   *storage.FileName
-	nextID uint32 // new active segment: one above every file seen
-}
-
-// tailCut is a torn or corrupt tail in the highest-ID file.
+// tailCut is a torn tail in the last file in replay order.
 type tailCut struct {
 	name   storage.FileName
 	offset int64 // end of the last valid record; cut back to here
@@ -56,20 +37,20 @@ func (e *Engine) recover(fsys vfs.FS) error {
 	}
 
 	var cut *tailCut
-	for i, name := range plan.replay {
+	for i, rf := range plan.replay {
 		// ignoreHints scans instead and leaves the hint on disk.
-		if plan.hint != nil && plan.hint.ID == name.ID && !e.opts.ignoreHints {
+		if rf.hint != nil && !e.opts.ignoreHints {
 			var used bool
-			if used, err = e.replayHint(fsys, name, *plan.hint); err != nil {
+			if used, err = e.replayHint(fsys, rf.name, *rf.hint); err != nil {
 				return err
 			}
 			if used {
 				continue // the data file is not read (DD 2.4.3)
 			}
-			plan.remove = append(plan.remove, *plan.hint)
+			plan.remove = append(plan.remove, *rf.hint)
 		}
 		last := i == len(plan.replay)-1
-		if cut, err = e.replayFile(fsys, name, last); err != nil {
+		if cut, err = e.replayFile(fsys, rf.name, last); err != nil {
 			return err
 		}
 	}
@@ -82,77 +63,23 @@ func (e *Engine) recover(fsys vfs.FS) error {
 			return err
 		}
 	}
-	for _, name := range plan.replay {
-		if err = e.store.Register(name); err != nil {
-			return e.translateWrite(fmt.Errorf("engine: recover: register %s: %w", name, err))
+	for _, rf := range plan.replay {
+		if err = e.store.Register(rf.name); err != nil {
+			return e.translateWrite(fmt.Errorf("engine: recover: register %s: %w", rf.name, err))
 		}
 	}
 	if err = e.store.CreateActive(plan.nextID); err != nil {
 		return e.translateWrite(fmt.Errorf("engine: create active segment %d: %w", plan.nextID, err))
 	}
+	// The ID counter continues above the active segment (ARCHITECTURE §5.4).
+	e.nextID = uint64(plan.nextID) + 1
 	// Registered sizes already reflect the tail cut.
 	e.diskBytes.Store(e.store.DiskBytes())
 	return nil
 }
 
-// planRecovery applies the naming rules (ARCHITECTURE §5.4 step 2). Non-data
-// names like LOCK are ignored; a malformed data name fails.
-func planRecovery(names []string) (recoveryPlan, error) {
-	var (
-		files      []storage.FileName
-		maxID      uint32
-		compactID  uint32
-		hasCompact bool
-	)
-	for _, base := range names {
-		name, ok, err := storage.ParseFileName(base)
-		if err != nil {
-			return recoveryPlan{}, err
-		}
-		if !ok {
-			continue
-		}
-		files = append(files, name)
-		maxID = max(maxID, name.ID)
-		if name.Kind == storage.KindCompact && (!hasCompact || name.ID > compactID) {
-			compactID, hasCompact = name.ID, true
-		}
-	}
-
-	plan := recoveryPlan{nextID: firstSegmentID}
-	if len(files) > 0 {
-		// *.tmp counts too, so a reserved ID is never reused.
-		if maxID == math.MaxUint32 {
-			return recoveryPlan{}, fmt.Errorf("file IDs exhausted at %d", maxID)
-		}
-		plan.nextID = maxID + 1
-	}
-	for _, f := range files {
-		switch {
-		case f.Kind == storage.KindHint && hasCompact && f.ID == compactID:
-			// The one hint whose data file survives (DD 2.4.6).
-			plan.hint = &f
-		case f.Readable() && (!hasCompact || f.ID >= compactID):
-			plan.replay = append(plan.replay, f)
-		default:
-			// *.tmp, a superseded data file, or a hint that is superseded
-			// or has no data file (DD 2.4.2).
-			plan.remove = append(plan.remove, f)
-		}
-	}
-	// The listing is sorted by name (compact_* before seg_*), so re-sort by ID.
-	slices.SortFunc(plan.replay, func(a, b storage.FileName) int { return cmp.Compare(a.ID, b.ID) })
-	for i := 1; i < len(plan.replay); i++ {
-		if a, b := plan.replay[i-1], plan.replay[i]; a.ID == b.ID {
-			// KeyDir entries name files by ID only, so IDs must be unique.
-			return recoveryPlan{}, fmt.Errorf("%w: %s and %s share file ID %d", ErrCorrupt, a, b, a.ID)
-		}
-	}
-	return plan, nil
-}
-
-// replayFile scans one file into KeyDir and liveBytes. It changes nothing on
-// disk: a cut is only planned.
+// replayFile scans one file into KeyDir, liveBytes and the file's counters
+// (DD 2.4.3). It changes nothing on disk: a cut is only planned.
 //
 // An early stop is classified by the bytes (DD 2.4.4): a torn tail in the
 // last file, if that file is a seg_, becomes a planned tailCut; any other
@@ -184,6 +111,9 @@ func (e *Engine) scanAndClassify(f vfs.File, path string, name storage.FileName,
 	}
 	sc := storage.NewScanner(f, size, storage.ScanOptions{})
 	scanErr := e.replayRecords(sc, name.ID)
+	// The file's Size counter (DD 2.5): its size after a planned cut, which
+	// is where the scan stopped. If Open fails instead, nothing is kept.
+	e.files.of(name.ID).Size = sc.Offset()
 	if scanErr == nil {
 		return nil, nil
 	}
@@ -254,8 +184,9 @@ func (e *Engine) removeStale(fsys vfs.FS, stale []storage.FileName) error {
 	return nil
 }
 
-// repairTail truncates the highest-ID file to its last valid record and fsyncs
-// it (DD 2.4.4, DD 2.4.5, DD 2.7.2). Failure fails Open: the file's state is unknown.
+// repairTail truncates the last file in replay order to its last valid
+// record and fsyncs it (DD 2.4.4, DD 2.4.5, DD 2.7.2). Failure fails Open:
+// the file's state is unknown.
 func (e *Engine) repairTail(fsys vfs.FS, cut tailCut) error {
 	path := filepath.Join(e.dir, cut.name.String())
 	f, err := fsys.Open(path)

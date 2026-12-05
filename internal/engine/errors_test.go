@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -333,6 +334,23 @@ func TestReadOnly_FileIDsExhausted(t *testing.T) {
 	require.ErrorIs(t, err, ErrKeyNotFound)
 	assert.Equal(t, []string{storage.SegmentName(math.MaxUint32 - 1), storage.SegmentName(math.MaxUint32)},
 		dataFiles(t, fsys, testDir), "no file was created")
+}
+
+// TestReadOnly_CompactFileIDsExhausted (DD 2.1, Storage item 7): with no ID
+// left for the output, Compact makes the engine read-only before touching
+// any file; reads keep working.
+func TestReadOnly_CompactFileIDsExhausted(t *testing.T) {
+	fsys := simfs.New()
+	e := openNearMaxID(t, fsys)
+	before := dataFiles(t, fsys, testDir)
+
+	err := e.Compact(context.Background())
+	requireOnlyEngineError(t, err, ErrReadOnly)
+	require.ErrorIs(t, err, storage.ErrIDsExhausted)
+	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
+	assertValue(t, e, "old", "v")
+	assert.Equal(t, before, dataFiles(t, fsys, testDir), "no file was created or removed")
 }
 
 // TestReadOnly_DropSyncDirFailureIsSeenAtOnce (ARCHITECTURE §6): a Drop

@@ -67,6 +67,13 @@ type Engine struct {
 	// and the matching KeyDir updates), rolls, the start of a compaction,
 	// Close. Order: mu → KeyDir → Store (DD 2.6).
 	mu sync.Mutex
+	// files holds every data file's counters (DD 2.5). Guarded by mu; Open
+	// fills it before the engine is shared (ARCHITECTURE §6).
+	files counterSet
+	// nextID is the next free file ID for a roll or a compaction output
+	// (reserveIDLocked). uint64, so "none left" is representable. Guarded
+	// by mu; Open sets it.
+	nextID uint64
 	// stopCompaction cancels the running merge; nil when none runs. Guarded
 	// by mu, so Close cancels it in the same critical section that sets
 	// closed (ARCHITECTURE §5.7 step 1).
@@ -103,6 +110,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 		lock:   lock,
 		store:  storage.NewStore(fsys, dir),
 		keydir: index.New(),
+		files:  make(counterSet),
 	}
 	if err = e.recover(fsys); err != nil {
 		// Translate before the cleanup, which cannot change what failed.

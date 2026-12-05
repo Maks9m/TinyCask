@@ -113,14 +113,13 @@ func checkInvariants(tb testing.TB, fsys vfs.FS, dir string, e *Engine) {
 }
 
 // checkerFiles lists dir's data files in replay order and asserts that
-// recovery left no *.tmp, nothing below the highest compaction output, and
-// no hint without its data file (DD 2.4.2). Hint files are not returned:
-// the checker always reads the data files themselves.
+// recovery left no *.tmp, no superseded data file, no two files with
+// overlapping intervals or a shared ID, and no hint without its data file
+// (DD 2.4.2). Hint files are not returned: the checker always reads the
+// data files themselves.
 func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 	tb.Helper()
-	var files []storage.FileName
-	var hints []storage.FileName
-	var compactID uint32
+	var files, hints, outputs []storage.FileName
 	for _, base := range mustList(tb, fsys, dir) {
 		name, ok, err := storage.ParseFileName(base)
 		require.NoError(tb, err)
@@ -129,26 +128,82 @@ func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 		}
 		require.NotContains(tb, []storage.FileKind{storage.KindCompactTmp, storage.KindHintTmp}, name.Kind,
 			"%s survived recovery", base)
-		if name.Kind == storage.KindHint {
+		switch name.Kind {
+		case storage.KindHint:
 			hints = append(hints, name)
 			continue
-		}
-		if name.Kind == storage.KindCompact {
-			compactID = max(compactID, name.ID)
+		case storage.KindCompact:
+			outputs = append(outputs, name)
 		}
 		files = append(files, name)
 	}
 	for _, h := range hints {
-		require.Contains(tb, files, compact(h.ID), "%s survived recovery without its data file", h)
+		require.Contains(tb, files, h.WithKind(storage.KindCompact), "%s survived recovery without its data file", h)
 	}
-	slices.SortFunc(files, func(a, b storage.FileName) int { return cmp.Compare(a.ID, b.ID) })
+	for _, f := range files {
+		for _, c := range outputs {
+			require.False(tb, checkerSupersedes(c, f), "%s is superseded by %s", f, c)
+		}
+	}
+	slices.SortFunc(files, func(a, b storage.FileName) int { return cmp.Compare(a.Interval().Lo, b.Interval().Lo) })
+	ids := make(map[uint32]bool)
 	for i, name := range files {
-		require.GreaterOrEqual(tb, name.ID, compactID, "%s is superseded by %s", name, storage.CompactName(compactID))
+		require.False(tb, ids[name.ID], "two files share ID %d", name.ID)
+		ids[name.ID] = true
 		if i > 0 {
-			require.NotEqual(tb, files[i-1].ID, name.ID, "two files share ID %d", name.ID)
+			require.Less(tb, files[i-1].Interval().Hi, name.Interval().Lo, "%s and %s overlap", files[i-1], name)
 		}
 	}
 	return files
+}
+
+// checkerSupersedes is DD 2.4.2 restated: output c supersedes data file f
+// if c has the higher ID and f's interval lies inside c's.
+func checkerSupersedes(c, f storage.FileName) bool {
+	ci, fi := c.Interval(), f.Interval()
+	return c.ID > f.ID && ci.Lo <= fi.Lo && fi.Hi <= ci.Hi
+}
+
+// checkCounters recounts every data file's counters from disk (DD 2.5) and
+// compares them with the engine's: Size is the file's length, Tomb the
+// size of its tombstones, Live the size of the PUTs that are the last
+// record of their key. Call it right after Open, which rebuilds the
+// counters from scans and hints (DD 2.4.3).
+func checkCounters(tb testing.TB, fsys vfs.FS, dir string, e *Engine) {
+	tb.Helper()
+	files := checkerFiles(tb, fsys, dir)
+	want := make(map[uint32]fileCounters, len(files))
+	last := make(map[string]logRecord)
+	for _, name := range files {
+		data := readFile(tb, fsys, filepath.Join(dir, name.String()))
+		c := fileCounters{Size: int64(len(data))}
+		for off := 0; off < len(data); {
+			rec, ok := checkerDecode(data, off)
+			require.True(tb, ok, "%s: bad record at offset %d", name, off)
+			if rec.typ == storage.TypeDelete {
+				c.Tomb += int64(rec.size)
+			}
+			last[string(rec.key)] = logRecord{typ: rec.typ, fileID: name.ID, valueSize: rec.valueSize}
+			off += rec.size
+		}
+		want[name.ID] = c
+	}
+	for key, rec := range last {
+		if rec.typ == storage.TypePut {
+			c := want[rec.fileID]
+			c.Live += storage.RecordSize(len(key), rec.valueSize)
+			want[rec.fileID] = c
+		}
+	}
+	got := e.files.snapshot()
+	for id, c := range got {
+		if _, ok := want[id]; !ok {
+			assert.Zero(tb, c, "counters of file %d, which is not in the directory", id)
+		}
+	}
+	for id, c := range want {
+		assert.Equal(tb, c, got[id], "counters of file %d", id)
+	}
 }
 
 // scanInto decodes one file from offset 0 with checkerDecode, records each
@@ -209,11 +264,14 @@ func fileNameByID(tb testing.TB, fsys vfs.FS, dir string, id uint32) string {
 // record, and add the new, empty active segment. It never rewrites bytes.
 func checkRemovedRanges(tb testing.TB, before, after map[string]string) {
 	tb.Helper()
-	var compactID uint32
+	var outputs []storage.FileName
 	for base := range before {
 		if name, ok := checkerName(tb, base); ok && name.Kind == storage.KindCompact {
-			compactID = max(compactID, name.ID)
+			outputs = append(outputs, name)
 		}
+	}
+	superseded := func(f storage.FileName) bool {
+		return slices.ContainsFunc(outputs, func(c storage.FileName) bool { return checkerSupersedes(c, f) })
 	}
 	for base, old := range before {
 		name, isData := checkerName(tb, base)
@@ -222,7 +280,7 @@ func checkRemovedRanges(tb testing.TB, before, after map[string]string) {
 			// A hint holds no data, so recovery may drop any hint it does
 			// not trust (DD 2.4.6), as well as *.tmp and superseded files.
 			removable := isData && (name.Kind == storage.KindCompactTmp || name.Kind == storage.KindHintTmp ||
-				name.Kind == storage.KindHint || name.ID < compactID)
+				name.Kind == storage.KindHint || superseded(name))
 			assert.True(tb, removable, "recovery deleted %s, which is neither *.tmp, a hint nor superseded", base)
 			continue
 		}
@@ -306,12 +364,36 @@ func TestInvariants_DetectsMismatch(t *testing.T) {
 	}
 }
 
+// TestInvariants_CountersChecker: checkCounters must notice a drift in any
+// of the three counters of a file (DD 2.5).
+func TestInvariants_CountersChecker(t *testing.T) {
+	for _, field := range []string{"Size", "Live", "Tomb"} {
+		t.Run(field, func(t *testing.T) {
+			sim := simfs.New()
+			writeDataFile(t, sim, testDir, seg(1).String(), true, putRec("a", "1"), putRec("gone", "2"), delRec("gone"))
+			e := reopen(t, sim, sim, testDir, testOptions(limits{}))
+			c := e.files.of(1)
+			switch field {
+			case "Size":
+				c.Size++
+			case "Live":
+				c.Live--
+			case "Tomb":
+				c.Tomb = 0
+			}
+			rec := &recordingTB{TB: t}
+			checkCounters(rec, sim, testDir, e)
+			assert.True(t, rec.failed, "checker missed the %s drift", field)
+		})
+	}
+}
+
 // TestInvariants_RemovedRangesChecker: check 3 must accept what recovery may
 // do and reject everything else.
 func TestInvariants_RemovedRangesChecker(t *testing.T) {
 	two := string(encodeRecs(t, putRec("a", "1"), putRec("b", "2")))
 	one := two[:recordSize("a", "1")]
-	s1, s2, c2, t3 := seg(1).String(), seg(2).String(), compact(2).String(), tmp(3).String()
+	s1, s2, c2, t3 := seg(1).String(), seg(2).String(), compact(1, 1, 2).String(), tmp(1, 2, 3).String()
 	tests := []struct {
 		name          string
 		before, after map[string]string
@@ -324,6 +406,8 @@ func TestInvariants_RemovedRangesChecker(t *testing.T) {
 		{"valid record cut", map[string]string{s1: two}, map[string]string{s1: one}, true},
 		{"bytes rewritten", map[string]string{s1: two}, map[string]string{s1: two[:len(two)-1] + "X"}, true},
 		{"live file deleted", map[string]string{s1: two, s2: one}, map[string]string{s2: one}, true},
+		{"file outside the output's interval deleted",
+			map[string]string{s1: two, s2: one, c2: two}, map[string]string{c2: two}, true},
 		{"non-empty file added", map[string]string{s1: two}, map[string]string{s1: two, s2: one}, true},
 	}
 	for _, tc := range tests {

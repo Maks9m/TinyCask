@@ -1,0 +1,50 @@
+# Hint file v2 golden bytes (DD 2.2.2, ARCHITECTURE §3.2). FROZEN: never
+# regenerate this file to make a test pass; a mismatch means the hint
+# format changed. Computed independently of the Go codec (Python
+# zlib.crc32 + struct.pack).
+#
+# Hint of compact_0000000003_0000000005_0000000009.data, 78 bytes holding
+# two PUT records and one tombstone:
+#   offset  0: PUT    key="k1"   value 5 bytes  timestamp=1  (21+2+5 = 28 bytes)
+#   offset 28: DELETE key="gone"                timestamp=2  (21+4+0 = 25 bytes)
+#   offset 53: PUT    key="key2" value 0 bytes  timestamp=3  (21+4+0 = 25 bytes)
+#
+# Header (32 B)
+54 43 48 49 4e 54 30 32    # Magic "TCHINT02"
+09 00 00 00                # DataFileID = 9, uint32 LE
+03 00 00 00                # IntervalLo = 3
+05 00 00 00                # IntervalHi = 5
+4e 00 00 00 00 00 00 00    # DataFileSize = 78, uint64 LE
+b2 fb a6 6e                # CRC32-IEEE of the 28 header bytes above
+#
+# Entry 1 (29 + 2 B)
+83 e4 c6 30                # CRC32-IEEE of every entry byte below
+01 00 00 00 00 00 00 00    # Timestamp = 1, uint64 LE
+01                         # Type = 1 (PUT)
+02 00 00 00                # KeySize = 2
+05 00 00 00                # ValSize = 5
+17 00 00 00 00 00 00 00    # ValueOffset = 23 (record at 0 + 21 + 2)
+6b 31                      # Key "k1"
+#
+# Entry 2 (29 + 4 B)
+07 4c 24 c8                # CRC32-IEEE of every entry byte below
+02 00 00 00 00 00 00 00    # Timestamp = 2
+02                         # Type = 2 (tombstone)
+04 00 00 00                # KeySize = 4
+00 00 00 00                # ValSize = 0 (required for a tombstone)
+35 00 00 00 00 00 00 00    # ValueOffset = 53 (record at 28 + 21 + 4)
+67 6f 6e 65                # Key "gone"
+#
+# Entry 3 (29 + 4 B)
+95 48 28 32                # CRC32-IEEE of every entry byte below
+03 00 00 00 00 00 00 00    # Timestamp = 3
+01                         # Type = 1 (PUT)
+04 00 00 00                # KeySize = 4
+00 00 00 00                # ValSize = 0
+4e 00 00 00 00 00 00 00    # ValueOffset = 78 (record at 53 + 21 + 4)
+6b 65 79 32                # Key "key2"
+#
+# Trailer (16 B)
+54 43 48 45 4e 44 30 31    # Magic "TCHEND01"
+03 00 00 00                # EntryCount = 3
+2e 61 b7 14                # CRC32-IEEE of the 12 trailer bytes above

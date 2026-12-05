@@ -45,16 +45,69 @@ func (c crashPoint) String() string {
 	return fmt.Sprintf("%s %s #%d %s", kind, c.op, c.n, c.base)
 }
 
+// crashMerge is one merge the sweep crashes: setup builds the directory
+// and opens it (the same way every time, so the call counts match), run
+// starts the merge, and hintTmp names the merge's .hint.tmp.
+type crashMerge struct {
+	name    string
+	setup   func(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history)
+	run     func(e *Engine) error
+	hintTmp string
+}
+
+// crashMerges are the two windows of scenario 2: a full merge, and a step
+// on a middle window with older and newer files outside it, the older ones
+// holding stale PUTs of keys deleted in the window (DD 3.3).
+func crashMerges(t *testing.T) []crashMerge {
+	full := crashMerge{
+		name: "full merge",
+		setup: func(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history) {
+			h := buildCompactable(t, fsys, opts)
+			e, err := Open(fsys, testDir, opts)
+			require.NoError(t, err)
+			return e, h
+		},
+		run:     func(e *Engine) error { return e.Compact(context.Background()) },
+		hintTmp: mergedHintTmpName(mergeOutputID),
+	}
+	var window []uint32
+	step := crashMerge{
+		name: "middle step",
+		setup: func(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history) {
+			h := buildCompactable(t, fsys, opts)
+			e, err := Open(fsys, testDir, opts)
+			require.NoError(t, err)
+			h.put(t, e, "late", "after the window")
+			forceRoll(t, e) // a newer sealed file after the window
+			window = innerWindowIDs(t, e)
+			return e, h
+		},
+		run: func(e *Engine) error {
+			_, err := mergeWindow(e, window...)
+			return err
+		},
+	}
+	// The reference run fixes the step's output name for the hint check.
+	fsys := simfs.New()
+	e, _ := step.setup(t, fsys, testOptions(limits{}))
+	job, err := mergeWindow(e, window...)
+	require.NoError(t, err)
+	require.False(t, job.CleanPredecessors, "the oldest file holds stale PUTs")
+	require.NoError(t, e.Close())
+	step.hintTmp = job.OutputName().WithKind(storage.KindHintTmp).String()
+	return []crashMerge{full, step}
+}
+
 // crashPoints runs one reference merge and returns a crash point before
 // every operation it logged, plus a torn variant of every write.
-func crashPoints(t *testing.T) []crashPoint {
+func crashPoints(t *testing.T, m crashMerge) []crashPoint {
 	t.Helper()
 	fsys := simfs.New()
 	opts := testOptions(limits{})
-	buildCompactable(t, fsys, opts)
-	e := openTest(t, fsys, opts)
+	e, _ := m.setup(t, fsys, opts)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	mark := len(fsys.Log())
-	require.NoError(t, e.Compact(context.Background()))
+	require.NoError(t, m.run(e))
 
 	seen := make(map[simfs.Op]int)
 	var points []crashPoint
@@ -69,10 +122,10 @@ func crashPoints(t *testing.T) []crashPoint {
 			points = append(points, p)
 		}
 	}
-	require.Greater(t, len(points), 20, "the merge has many steps")
+	require.Greater(t, len(points), 10, "the merge has many steps")
 	hintSteps := make(map[simfs.Op]bool)
 	for _, p := range points {
-		if p.base == storage.HintTmpName(mergeOutputID) {
+		if p.base == m.hintTmp {
 			hintSteps[p.op] = true
 		}
 	}
@@ -138,44 +191,46 @@ func restartModes() []struct {
 	}
 }
 
-// TestCrash_InterruptedCompaction (DD 3.3 scenario 2; DD 2.4.2, DD 2.5.3,
-// DD 2.5.4, DD 2.5.7, DD 2.7.2): for every write, sync, rename, remove and
-// other logged step of one merge, hint writing included, and after its
-// last step, crash there and restart three ways. The recovered engine
-// equals the model and passes every reopen check; checkInvariants compares
-// a KeyDir loaded from a surviving hint with a full scan (DD 3.4,
-// property 7).
+// TestCrash_InterruptedCompaction (DD 3.3 scenario 2; DD 2.4.2, DD 2.5.2,
+// DD 2.5.3, DD 2.5.4, DD 2.5.6, DD 2.5.7, DD 2.7.2): for a full merge and
+// for a step on a middle window, at every write, sync, rename, remove
+// (including between the window's deletions) and other logged step, hint
+// writing included, and after the last step, crash there and restart three
+// ways. The recovered engine equals the model, no deleted key comes back,
+// and every reopen check passes; checkInvariants compares a KeyDir loaded
+// from a surviving hint with a full scan, and checkCounters the file
+// counters with a recount (DD 3.4, properties 7 and 9).
 func TestCrash_InterruptedCompaction(t *testing.T) {
-	points := crashPoints(t)
-	// The extra point crashes after the merge has finished.
-	for i := 0; i <= len(points); i++ {
-		name := "after the merge"
-		if i < len(points) {
-			name = points[i].String()
-		}
-		for _, mode := range restartModes() {
-			t.Run(name+"/"+mode.name, func(t *testing.T) {
-				fsys := simfs.New()
-				opts := testOptions(limits{})
-				h := buildCompactable(t, fsys, opts)
-				e, err := Open(fsys, testDir, opts)
-				require.NoError(t, err)
+	for _, m := range crashMerges(t) {
+		points := crashPoints(t, m)
+		// The extra point crashes after the merge has finished.
+		for i := 0; i <= len(points); i++ {
+			name := "after the merge"
+			if i < len(points) {
+				name = points[i].String()
+			}
+			for _, mode := range restartModes() {
+				t.Run(m.name+"/"+name+"/"+mode.name, func(t *testing.T) {
+					fsys := simfs.New()
+					opts := testOptions(limits{})
+					e, h := m.setup(t, fsys, opts)
 
-				if i < len(points) {
-					fired := armCrash(t, fsys, points[i])
-					require.Error(t, e.Compact(context.Background()))
-					require.True(t, fired(), "the crash point was reached")
-					require.True(t, fsys.Crashed())
-				} else {
-					require.NoError(t, e.Compact(context.Background()))
-					fsys.Crash()
-				}
-				assert.Error(t, e.Close(), "every handle died in the crash")
+					if i < len(points) {
+						fired := armCrash(t, fsys, points[i])
+						require.Error(t, m.run(e))
+						require.True(t, fired(), "the crash point was reached")
+						require.True(t, fsys.Crashed())
+					} else {
+						require.NoError(t, m.run(e))
+						fsys.Crash()
+					}
+					assert.Error(t, e.Close(), "every handle died in the crash")
 
-				mode.restart(t, fsys, opts, h)
-				e = reopen(t, fsys, fsys, testDir, opts)
-				h.check(t, e)
-			})
+					mode.restart(t, fsys, opts, h)
+					e = reopen(t, fsys, fsys, testDir, opts)
+					h.check(t, e)
+				})
+			}
 		}
 	}
 }

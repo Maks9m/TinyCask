@@ -34,21 +34,22 @@ func hintFixture(t *testing.T) (*fixture, Job) {
 	return f, f.job()
 }
 
-// readHint returns the entries of compact_<id>.hint, checked against the
-// data file.
-func readHint(t *testing.T, f *fixture, id uint32) []storage.HintEntry {
+// readHint returns the entries of the hint of job's output, checked
+// against the data file.
+func readHint(t *testing.T, f *fixture, job Job) []storage.HintEntry {
 	t.Helper()
-	data, err := f.fsys.Open(filepath.Join(testDir, storage.CompactName(id)))
+	name := job.OutputName()
+	data, err := f.fsys.Open(filepath.Join(testDir, name.String()))
 	require.NoError(t, err)
 	size, err := data.Size()
 	require.NoError(t, err)
 	require.NoError(t, data.Close())
 
-	h, err := f.fsys.Open(filepath.Join(testDir, storage.HintName(id)))
+	h, err := f.fsys.Open(filepath.Join(testDir, name.WithKind(storage.KindHint).String()))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, h.Close()) }()
 	var out []storage.HintEntry
-	require.NoError(t, storage.ReadHint(h, id, size, func(e storage.HintEntry) error {
+	require.NoError(t, storage.ReadHint(h, name, size, func(e storage.HintEntry) error {
 		e.Key = bytes.Clone(e.Key)
 		out = append(out, e)
 		return nil
@@ -65,10 +66,11 @@ func TestCompactorHint_DescribesEveryCopy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, res.HintErr)
 
-	entries := readHint(t, f, job.Output)
+	entries := readHint(t, f, job)
 	require.Len(t, entries, res.Copied)
 	require.Equal(t, 2, res.Copied)
 	for _, he := range entries {
+		assert.Equal(t, storage.TypePut, he.Type, "%s", he.Key)
 		got, ok := f.kd.Get(he.Key)
 		require.True(t, ok, "%s", he.Key)
 		assert.Equal(t, index.Entry{
@@ -94,8 +96,8 @@ func TestCompactorHint_FailureKeepsTheMerge(t *testing.T) {
 	assert.Equal(t, []uint32{job.Output}, f.store.SealedIDs(), "inputs dropped")
 	names, err := f.fsys.List(testDir)
 	require.NoError(t, err)
-	assert.NotContains(t, names, storage.HintName(job.Output))
-	assert.NotContains(t, names, storage.HintTmpName(job.Output))
+	assert.NotContains(t, names, storage.HintName(job.Interval, job.Output))
+	assert.NotContains(t, names, storage.HintTmpName(job.Interval, job.Output))
 	assert.Equal(t, "333", f.value("a"))
 }
 

@@ -22,14 +22,17 @@ import (
 // Hint files end to end (DD 2.2.2, DD 2.4.6, DD 2.5.4; ARCHITECTURE §5.4
 // step 3, §5.5 step 4). Names contain "Hint" for the G6 verification filter.
 
-// Hint layout offsets, restated from DD 2.2.2 so these tests do not lean on
-// the codec they check.
+// Hint v2 layout offsets, restated from DD 2.2.2 so these tests do not lean
+// on the codec they check.
 const (
 	hintHdrDataID      = 8
-	hintHdrDataSize    = 12
-	hintHdrCRC         = 20
-	hintEntKeySize     = 12
-	hintEntValueOffset = 20
+	hintHdrLo          = 12
+	hintHdrDataSize    = 20
+	hintHdrCRC         = 28
+	hintEntType        = 12
+	hintEntKeySize     = 13
+	hintEntValueSize   = 17
+	hintEntValueOffset = 21
 	hintTrlCount       = 8
 	hintTrlCRC         = 12
 )
@@ -43,7 +46,7 @@ func buildHinted(tb testing.TB, fsys vfs.FS, opts Options) *history {
 	require.NoError(tb, err)
 	require.NoError(tb, e.Compact(context.Background()))
 	require.NoError(tb, e.Close())
-	require.Contains(tb, hintFiles(tb, fsys, testDir), storage.HintName(mergeOutputID))
+	require.Contains(tb, hintFiles(tb, fsys, testDir), mergedHintName(mergeOutputID))
 	return h
 }
 
@@ -125,6 +128,7 @@ func reopenCounting(tb testing.TB, sim *simfs.SimFS, opts Options) (e *Engine, a
 	tb.Cleanup(func() { require.NoError(tb, e.Close()) })
 
 	checkInvariants(tb, sim, testDir, e)
+	checkCounters(tb, sim, testDir, e)
 	checkRemovedRanges(tb, before, snapshot(tb, sim, testDir))
 	checkSynced(tb, sim, sim, testDir)
 	checkReadOnlyOwner(tb, e)
@@ -152,15 +156,15 @@ func TestHint_StartupReadsHintNotDataFile(t *testing.T) {
 	opts := testOptions(limits{})
 	h := buildHinted(t, sim, opts)
 	want, wantLive := fullScanKeyDir(t, sim, opts, h)
-	require.Contains(t, hintFiles(t, sim, testDir), storage.HintName(mergeOutputID), "ignoreHints leaves the hint")
+	require.Contains(t, hintFiles(t, sim, testDir), mergedHintName(mergeOutputID), "ignoreHints leaves the hint")
 
 	e, atOpen, fsys := reopenCounting(t, sim, opts)
-	assert.Positive(t, atOpen[storage.HintName(mergeOutputID)], "the hint was read")
-	assert.Zero(t, atOpen[storage.CompactName(mergeOutputID)], "the data file was not read at startup")
+	assert.Positive(t, atOpen[mergedHintName(mergeOutputID)], "the hint was read")
+	assert.Zero(t, atOpen[mergedName(mergeOutputID)], "the data file was not read at startup")
 	assert.Equal(t, want, keydirOf(e, h))
 	assert.Equal(t, wantLive, e.liveBytes.Load())
 	h.check(t, e)
-	assert.Positive(t, fsys.count(storage.CompactName(mergeOutputID)), "Get reads the data file")
+	assert.Positive(t, fsys.count(mergedName(mergeOutputID)), "Get reads the data file")
 }
 
 // TestHint_OnOSFS: the hint written and trusted on the real disk.
@@ -170,13 +174,13 @@ func TestHint_OnOSFS(t *testing.T) {
 	m := activeID(t, e) + 1
 	require.NoError(t, e.Compact(context.Background()))
 	require.NoError(t, e.Close())
-	assert.Contains(t, mustList(t, osfs, dir), storage.HintName(m))
+	assert.Contains(t, mustList(t, osfs, dir), mergedHintName(m))
 
 	fsys := newReadCountFS(osfs)
 	e, err := Open(fsys, dir, testOptions(limits{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
-	assert.Zero(t, fsys.count(storage.CompactName(m)), "the data file was not read at startup")
+	assert.Zero(t, fsys.count(mergedName(m)), "the data file was not read at startup")
 	checkInvariants(t, osfs, dir, e)
 	assertValue(t, e, "key-00", "overwritten")
 }
@@ -222,10 +226,33 @@ func hintTrustRules() []struct {
 		edit hintEdit
 	}{
 		{"header magic", flipHintByte(func([]byte) int { return 0 })},
+		{"retired v1 magic", func(_ testing.TB, b []byte) []byte {
+			copy(b, "TCHINT01")
+			resealHintHeader(b)
+			return b
+		}},
 		{"header crc", flipHintByte(func([]byte) int { return hintHdrCRC })},
 		{"data file id is not M", func(_ testing.TB, b []byte) []byte {
 			binary.LittleEndian.PutUint32(b[hintHdrDataID:], mergeOutputID-1)
 			resealHintHeader(b)
+			return b
+		}},
+		{"interval differs from the name", func(_ testing.TB, b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[hintHdrLo:], binary.LittleEndian.Uint32(b[hintHdrLo:])+1)
+			resealHintHeader(b)
+			return b
+		}},
+		{"unknown entry type", func(tb testing.TB, b []byte) []byte {
+			e := firstHintEntry(tb, b)
+			e[hintEntType] = 3
+			resealHintEntry(e)
+			return b
+		}},
+		{"tombstone entry with a value", func(tb testing.TB, b []byte) []byte {
+			e := firstHintEntry(tb, b)
+			require.NotZero(tb, binary.LittleEndian.Uint32(e[hintEntValueSize:]), "the first record has a value")
+			e[hintEntType] = byte(storage.TypeDelete)
+			resealHintEntry(e)
 			return b
 		}},
 		{"data file size differs", func(_ testing.TB, b []byte) []byte {
@@ -292,15 +319,15 @@ func TestHint_TrustRules(t *testing.T) {
 			want, wantLive := keydirOf(e, h), e.liveBytes.Load()
 			require.NoError(t, e.Close())
 
-			path := filepath.Join(testDir, storage.HintName(mergeOutputID))
+			path := filepath.Join(testDir, mergedHintName(mergeOutputID))
 			rewriteFile(t, sim, path, c.edit(t, readFile(t, sim, path)))
 
 			logs := newLogRecorder()
 			opts.Logger = logs.logger()
 			e, atOpen, _ := reopenCounting(t, sim, opts)
 			assert.True(t, logs.has(warnHintRejected), "a warning is logged")
-			assert.Positive(t, atOpen[storage.CompactName(mergeOutputID)], "the data file was scanned")
-			assert.NotContains(t, mustList(t, sim, testDir), storage.HintName(mergeOutputID), "the hint is deleted")
+			assert.Positive(t, atOpen[mergedName(mergeOutputID)], "the data file was scanned")
+			assert.NotContains(t, mustList(t, sim, testDir), mergedHintName(mergeOutputID), "the hint is deleted")
 			assert.Equal(t, want, keydirOf(e, h))
 			assert.Equal(t, wantLive, e.liveBytes.Load())
 			h.check(t, e)
@@ -319,12 +346,12 @@ func TestHint_RecoveryRemovesUntrustedHintFiles(t *testing.T) {
 	sim := simfs.New()
 	opts := testOptions(limits{})
 	h := buildHinted(t, sim, opts)
-	good := readFile(t, sim, filepath.Join(testDir, storage.HintName(mergeOutputID)))
+	good := readFile(t, sim, filepath.Join(testDir, mergedHintName(mergeOutputID)))
 	strays := []string{
-		storage.HintName(mergeOutputID - 2),    // superseded by compact_M
-		storage.HintName(mergeOutputID + 40),   // no data file
-		storage.HintTmpName(mergeOutputID),     // unfinished
-		storage.HintTmpName(mergeOutputID + 1), // unfinished, above every file
+		compact(1, 2, 3).WithKind(storage.KindHint).String(),                              // superseded by merged(M)
+		compact(1, mergeOutputID-1, mergeOutputID+40).WithKind(storage.KindHint).String(), // no data file
+		mergedHintTmpName(mergeOutputID),                                                  // unfinished
+		compact(1, mergeOutputID, mergeOutputID+1).WithKind(storage.KindHintTmp).String(), // unfinished, above every file
 	}
 	for _, base := range strays {
 		writeRaw(t, sim, filepath.Join(testDir, base), good)
@@ -336,8 +363,8 @@ func TestHint_RecoveryRemovesUntrustedHintFiles(t *testing.T) {
 		assert.NotContains(t, names, base)
 		assert.Zero(t, atOpen[base], "%s was read", base)
 	}
-	assert.Contains(t, names, storage.HintName(mergeOutputID))
-	assert.Zero(t, atOpen[storage.CompactName(mergeOutputID)], "the surviving hint was used")
+	assert.Contains(t, names, mergedHintName(mergeOutputID))
+	assert.Zero(t, atOpen[mergedName(mergeOutputID)], "the surviving hint was used")
 	h.check(t, e)
 	assert.Greater(t, activeID(t, e), uint32(mergeOutputID+40), "a stray hint's ID is never reused")
 }
@@ -367,13 +394,13 @@ func TestHint_StepOrder(t *testing.T) {
 	ops := fsys.Log()[mark:]
 
 	dir := "syncdir " + filepath.Base(testDir)
-	tmp, final := storage.HintTmpName(mergeOutputID), storage.HintName(mergeOutputID)
+	tmp, final := mergedHintTmpName(mergeOutputID), mergedHintName(mergeOutputID)
 	at := func(entry string) int {
 		i := indexOf(ops, entry, 0)
 		require.GreaterOrEqual(t, i, 0, "missing %q in %v", entry, ops)
 		return i
 	}
-	dataRename := at("rename " + storage.CompactTmpName(mergeOutputID) + " " + storage.CompactName(mergeOutputID))
+	dataRename := at("rename " + mergedTmpName(mergeOutputID) + " " + mergedName(mergeOutputID))
 	dataDurable := indexOf(ops, dir, dataRename)
 	create, write, sync, rename := at("create "+tmp), at("write "+tmp), at("sync "+tmp), at("rename "+tmp+" "+final)
 	hintDurable := indexOf(ops, dir, rename)
@@ -447,7 +474,7 @@ func TestFault_CompactHint(t *testing.T) {
 			err = e.Compact(context.Background())
 			assert.False(t, fsys.Disarm(c.op), "the fault fired")
 			names := mustList(t, fsys, testDir)
-			assert.NotContains(t, names, storage.HintTmpName(mergeOutputID), "no .hint.tmp is left behind")
+			assert.NotContains(t, names, mergedHintTmpName(mergeOutputID), "no .hint.tmp is left behind")
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)
 			if c.readOnly {
 				requireTranslatedIO(t, err, simfs.ErrInjected)
@@ -455,7 +482,7 @@ func TestFault_CompactHint(t *testing.T) {
 			} else {
 				require.NoError(t, err, "the merge completes without its hint")
 				assert.True(t, logs.has("engine: compaction finished without a hint file"))
-				assert.NotContains(t, names, storage.HintName(mergeOutputID))
+				assert.NotContains(t, names, mergedHintName(mergeOutputID))
 				assert.Equal(t, uint64(1), e.Stats().Compactions)
 				requireCompactedLayoutNoHint(t, fsys, mergeOutputID, mergeOutputID+1)
 				h.put(t, e, "after", "fault")
@@ -473,7 +500,7 @@ func TestFault_CompactHint(t *testing.T) {
 // finished without its hint.
 func requireCompactedLayoutNoHint(tb testing.TB, fsys vfs.FS, m uint32, newer ...uint32) {
 	tb.Helper()
-	want := []string{storage.CompactName(m)}
+	want := []string{mergedName(m)}
 	for _, id := range newer {
 		want = append(want, storage.SegmentName(id))
 	}
@@ -498,6 +525,6 @@ func TestHint_SecondMergeDropsFirstHint(t *testing.T) {
 	require.NoError(t, e.Close())
 
 	e, atOpen, _ := reopenCounting(t, sim, opts)
-	assert.Zero(t, atOpen[storage.CompactName(m)], "the new hint was used")
+	assert.Zero(t, atOpen[mergedName(m)], "the new hint was used")
 	h.check(t, e)
 }

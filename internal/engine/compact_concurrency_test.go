@@ -230,7 +230,7 @@ func TestCompact_CancelStopsMerge(t *testing.T) {
 
 	err := e.Compact(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, 1, countOps(fsys.Log()[mark:], "write "+storage.CompactTmpName(m)),
+	assert.Equal(t, 1, countOps(fsys.Log()[mark:], "write "+mergedTmpName(m)),
 		"the merge stopped right after the write in progress")
 	requireNoCompactLeftovers(t, e, fsys, m)
 	h.check(t, e)
@@ -260,9 +260,9 @@ func TestCompact_CloseStopsMerge(t *testing.T) {
 	requireOnlyEngineError(t, err, ErrClosed)
 	require.ErrorIs(t, err, context.Canceled)
 	require.NoError(t, recvOrFail(t, closed))
-	assert.Equal(t, 1, countOps(fsys.Log()[mark:], "write "+storage.CompactTmpName(m)))
-	assert.NotContains(t, mustList(t, fsys, testDir), storage.CompactTmpName(m))
-	assert.NotContains(t, mustList(t, fsys, testDir), storage.CompactName(m))
+	assert.Equal(t, 1, countOps(fsys.Log()[mark:], "write "+mergedTmpName(m)))
+	assert.NotContains(t, mustList(t, fsys, testDir), mergedTmpName(m))
+	assert.NotContains(t, mustList(t, fsys, testDir), mergedName(m))
 
 	e = reopen(t, fsys, fsys, testDir, opts)
 	h.check(t, e)
@@ -314,8 +314,8 @@ func TestCompact_CanceledBeforeStart(t *testing.T) {
 func requireNoCompactLeftovers(tb testing.TB, e *Engine, fsys vfs.FS, m uint32) {
 	tb.Helper()
 	names := mustList(tb, fsys, testDir)
-	assert.NotContains(tb, names, storage.CompactTmpName(m))
-	assert.NotContains(tb, names, storage.CompactName(m))
+	assert.NotContains(tb, names, mergedTmpName(m))
+	assert.NotContains(tb, names, mergedName(m))
 	assert.False(tb, e.Stats().ReadOnly)
 }
 

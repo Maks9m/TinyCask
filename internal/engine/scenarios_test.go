@@ -129,7 +129,7 @@ func TestClose_RacesGetAndPut(t *testing.T) {
 // Close.
 func TestEngine_StatsCountsFiles(t *testing.T) {
 	fsys := simfs.New()
-	writeDataFile(t, fsys, testDir, storage.CompactName(5), true, putRec("a", "1"))
+	writeDataFile(t, fsys, testDir, compact(1, 4, 5).String(), true, putRec("a", "1"))
 	writeDataFile(t, fsys, testDir, storage.SegmentName(6), true, putRec("b", "2"))
 	e, err := Open(fsys, testDir, testOptions(limits{}))
 	require.NoError(t, err)

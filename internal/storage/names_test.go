@@ -10,21 +10,79 @@ import (
 
 func TestFileName_Format(t *testing.T) {
 	t.Parallel()
+	iv := Interval{Lo: 3, Hi: 5}
 	assert.Equal(t, "seg_0000000007.data", SegmentName(7))
-	assert.Equal(t, "compact_0000000042.data", CompactName(42))
-	assert.Equal(t, "compact_0000000042.tmp", CompactTmpName(42))
-	assert.Equal(t, "compact_0000000042.hint", HintName(42))
-	assert.Equal(t, "compact_0000000042.hint.tmp", HintTmpName(42))
+	assert.Equal(t, "compact_0000000003_0000000005_0000000042.data", CompactName(iv, 42))
+	assert.Equal(t, "compact_0000000003_0000000005_0000000042.tmp", CompactTmpName(iv, 42))
+	assert.Equal(t, "compact_0000000003_0000000005_0000000042.hint", HintName(iv, 42))
+	assert.Equal(t, "compact_0000000003_0000000005_0000000042.hint.tmp", HintTmpName(iv, 42))
 	assert.Equal(t, "seg_4294967295.data", SegmentName(math.MaxUint32))
 	assert.Equal(t, "seg_0000000000.data", SegmentName(0))
 	assert.Empty(t, FileName{Kind: 0, ID: 1}.String(), "unknown kind has no name")
 }
 
+// TestFileName_Interval: a segment occupies [ID, ID], a compaction file
+// the interval in its name (DD 2.1, Storage item 8).
+func TestFileName_Interval(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, Interval{Lo: 7, Hi: 7}, FileName{Kind: KindSegment, ID: 7}.Interval())
+	out := CompactFile(Interval{Lo: 3, Hi: 5}, 9)
+	for _, k := range []FileKind{KindCompact, KindCompactTmp, KindHint, KindHintTmp} {
+		assert.Equal(t, Interval{Lo: 3, Hi: 5}, out.WithKind(k).Interval(), "%v", k)
+		assert.Equal(t, uint32(9), out.WithKind(k).ID)
+	}
+}
+
+func TestInterval_Relations(t *testing.T) {
+	t.Parallel()
+	a := Interval{Lo: 3, Hi: 5}
+	cases := []struct {
+		name               string
+		b                  Interval
+		contains, overlaps bool
+	}{
+		{"equal", Interval{3, 5}, true, true},
+		{"inside", Interval{4, 4}, true, true},
+		{"left edge", Interval{3, 3}, true, true},
+		{"right edge", Interval{5, 5}, true, true},
+		{"partial left", Interval{1, 3}, false, true},
+		{"partial right", Interval{5, 8}, false, true},
+		{"around", Interval{2, 6}, false, true},
+		{"before", Interval{1, 2}, false, false},
+		{"after", Interval{6, 9}, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, c.contains, a.Contains(c.b), "contains")
+			assert.Equal(t, c.overlaps, a.Overlaps(c.b), "overlaps")
+			assert.Equal(t, c.overlaps, c.b.Overlaps(a), "overlaps is symmetric")
+		})
+	}
+	assert.Equal(t, Interval{1, 9}, Interval{4, 9}.Union(Interval{1, 2}))
+	assert.Equal(t, "[3, 5]", a.String())
+}
+
 func TestFileName_RoundTrip(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []FileKind{KindSegment, KindCompact, KindCompactTmp, KindHint, KindHintTmp} {
-		for _, id := range []uint32{0, 1, 9, 10, 123456789, math.MaxUint32 - 1, math.MaxUint32} {
-			want := FileName{Kind: kind, ID: id}
+	ids := []uint32{0, 1, 9, 10, 123456789, math.MaxUint32 - 1, math.MaxUint32}
+	for _, id := range ids {
+		want := FileName{Kind: KindSegment, ID: id}
+		got, ok, err := ParseFileName(want.String())
+		require.NoError(t, err, want.String())
+		require.True(t, ok, want.String())
+		assert.Equal(t, want, got)
+	}
+	intervals := []FileName{
+		{ID: 1, Lo: 0, Hi: 0},
+		{ID: 9, Lo: 3, Hi: 5},
+		{ID: 10, Lo: 9, Hi: 9},
+		{ID: math.MaxUint32, Lo: 0, Hi: math.MaxUint32 - 1},
+		{ID: math.MaxUint32, Lo: math.MaxUint32 - 1, Hi: math.MaxUint32 - 1},
+	}
+	for _, kind := range []FileKind{KindCompact, KindCompactTmp, KindHint, KindHintTmp} {
+		for _, n := range intervals {
+			want := n.WithKind(kind)
 			got, ok, err := ParseFileName(want.String())
 			require.NoError(t, err, want.String())
 			require.True(t, ok, want.String())
@@ -45,11 +103,11 @@ func TestParseFileName_IgnoresUnknownNames(t *testing.T) {
 		"xseg_0000000001.data",
 		"seg-0000000001.data",
 		"SEG_0000000001.data",
-		"compact_0000000001.tmp~",
-		"compact_0000000001.TMP",
-		"compact_0000000001.hint~",
-		"compact_0000000001.hint.bak",
-		"compact_0000000001.HINT",
+		"compact_0000000001_0000000002_0000000003.tmp~",
+		"compact_0000000001_0000000002_0000000003.TMP",
+		"compact_0000000001_0000000002_0000000003.hint~",
+		"compact_0000000001_0000000002_0000000003.hint.bak",
+		"compact_0000000001_0000000002_0000000003.HINT",
 		"seg_0000000001.hint",
 		".seg_0000000001.data",
 		"0000000001.data",
@@ -61,31 +119,43 @@ func TestParseFileName_IgnoresUnknownNames(t *testing.T) {
 	}
 }
 
-func TestParseFileName_RejectsMalformedIDs(t *testing.T) {
+// TestParseFileName_RejectsMalformed: a name that matches a pattern but
+// has a bad number, breaks lo ≤ hi < id, or uses the retired v1.2 form
+// compact_<id>.* makes the directory untrustworthy (DD 2.1, Storage item 5).
+func TestParseFileName_RejectsMalformed(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{
-		"seg_.data",
-		"seg_1.data",
-		"seg_000000001.data",   // 9 digits
-		"seg_00000000001.data", // 11 digits
-		"seg_000000000a.data",
-		"seg_+000000001.data",
-		"seg_-000000001.data",
-		"seg_ 000000001.data",
-		"seg_4294967296.data", // MaxUint32 + 1
-		"seg_9999999999.data",
-		"compact_12.data",
-		"compact_000000000x.tmp",
-		"compact_99999999999.tmp",
-		"compact_1.hint",
-		"compact_000000000x.hint.tmp",
-		"compact_0000000001.data.hint",
+	for _, c := range []struct{ why, name string }{
+		{"empty id", "seg_.data"},
+		{"short id", "seg_1.data"},
+		{"9 digits", "seg_000000001.data"},
+		{"11 digits", "seg_00000000001.data"},
+		{"non-digit", "seg_000000000a.data"},
+		{"plus sign", "seg_+000000001.data"},
+		{"minus sign", "seg_-000000001.data"},
+		{"space", "seg_ 000000001.data"},
+		{"above MaxUint32", "seg_4294967296.data"},
+		{"far above MaxUint32", "seg_9999999999.data"},
+		{"v1.2 output", "compact_0000000012.data"},
+		{"v1.2 tmp", "compact_0000000012.tmp"},
+		{"v1.2 hint", "compact_0000000012.hint"},
+		{"v1.2 hint tmp", "compact_0000000012.hint.tmp"},
+		{"two numbers", "compact_0000000001_0000000003.data"},
+		{"four numbers", "compact_0000000001_0000000002_0000000003_0000000004.data"},
+		{"short lo", "compact_1_0000000002_0000000003.data"},
+		{"bad hi", "compact_0000000001_000000000x_0000000003.tmp"},
+		{"big id", "compact_0000000001_0000000002_4294967296.hint"},
+		{"empty part", "compact_0000000001__0000000003.data"},
+		{"lo above hi", "compact_0000000005_0000000003_0000000009.data"},
+		{"hi equals id", "compact_0000000003_0000000009_0000000009.data"},
+		{"hi above id", "compact_0000000003_0000000010_0000000009.hint"},
+		{"id zero", "compact_0000000000_0000000000_0000000000.tmp"},
+		{"hint of a data name", "compact_0000000001_0000000002_0000000003.data.hint"},
 	} {
-		got, ok, err := ParseFileName(name)
-		require.ErrorIs(t, err, ErrBadFileName, "%q", name)
-		assert.Contains(t, err.Error(), name)
-		assert.False(t, ok, "%q", name)
-		assert.Zero(t, got, "%q", name)
+		got, ok, err := ParseFileName(c.name)
+		require.ErrorIs(t, err, ErrBadFileName, "%s: %q", c.why, c.name)
+		assert.Contains(t, err.Error(), c.name)
+		assert.False(t, ok, "%s", c.why)
+		assert.Zero(t, got, "%s", c.why)
 	}
 }
 

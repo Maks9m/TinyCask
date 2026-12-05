@@ -38,8 +38,8 @@ var ErrStoreDamaged = errors.New("storage: store damaged, writes refused")
 var ErrNoActiveSegment = errors.New("storage: no active segment")
 
 // ErrSegmentOrder reports a file ID that breaks the Store's ordering rules
-// (DD 2.1, ARCHITECTURE §3.3): duplicate, active not highest, sealed above
-// active, or dropping the active segment.
+// (DD 2.1, ARCHITECTURE §6): duplicate, active not highest, a sealed
+// segment above the active one, or dropping the active segment.
 var ErrSegmentOrder = errors.New("storage: file ID out of order")
 
 // ErrStoreClosed reports a call on a Store after Close.
@@ -50,9 +50,9 @@ var ErrStoreClosed = errors.New("storage: store closed")
 // means a caller bug, never a disk problem (ARCHITECTURE §6).
 var ErrConcurrentWrite = errors.New("storage: concurrent write call")
 
-// ErrIDsExhausted reports that the active segment already has the highest
-// uint32 ID, so there is no segment to roll to. The Store refuses writes
-// from then on (DD 2.1, Storage item 7).
+// ErrIDsExhausted reports that no uint32 ID is left for a roll or a
+// compaction output. The Store refuses writes from then on (DD 2.1,
+// Storage item 7).
 var ErrIDsExhausted = errors.New("storage: file IDs exhausted")
 
 // violation names the structure rule a record breaks (DD 2.2.1), shared by
