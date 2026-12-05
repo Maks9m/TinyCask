@@ -19,6 +19,7 @@ You are the outside judge for a TinyCask ticket. The main session wrote the code
 6. For new code that touches disk, find tests that inject a failed write, a short write and a failed sync. Grep for `TestCrash_`/`TestFault_` and SimFS fault calls.
 7. Grep the changed `.go` files for exported identifiers without a doc comment and for `TODO` without a ticket ID.
 8. Check whether the ticket's checkbox in `ROADMAP.md` is ticked.
+9. Run `git branch --show-current` and compare it with the group's **Branch** line in `ROADMAP.md`. Work done on `main` or on another branch is a FAIL.
 
 Never run `git commit`, `git push`, `rm -rf`, `git reset`, `go mod tidy` or any command that rewrites files. Do not delete or regenerate testdata.
 

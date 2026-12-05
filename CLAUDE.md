@@ -13,6 +13,12 @@ Bitcask-style key-value store in Go: append-only log segments, an in-memory KeyD
 
 - Before coding, read the group in `ROADMAP.md` and the DD clauses and `ARCHITECTURE.md` sections it names.
 - Work on **exactly one ticket group** per session, part by part in the listed order. Do not start the next group unasked. If the user says "continue group Gn from part X", start there.
+- **Start every new group on its own branch.** Before any other change:
+  1. `git status --short` must be empty and `git branch --show-current` must print `main`.
+  2. Run `git switch -c <branch>` with the name in the group's **Branch** line in `ROADMAP.md`.
+  3. If you are not on `main`, the tree is dirty, or the branch already exists, stop and ask the user. Don't stash, switch or reset to fix it yourself.
+
+  When continuing a group, only check that its branch is checked out.
 - If a group cannot be done without changing the architecture or the design doc, stop and ask. A hook asks the user to confirm any edit to `docs/`, `ARCHITECTURE.md` or `.env`.
 
 ## Stack (locked)
@@ -76,7 +82,7 @@ A working checklist. Each item names the clause that owns the rule: **DD x.y** i
 - New third-party dependencies, new packages, or new top-level directories not listed in ARCHITECTURE §2
 - Features listed as out of scope in ARCHITECTURE §14 (TTL, scans, `MSET`/batches, incremental compaction, auth, metrics…)
 - Weakening, skipping or deleting a failing test to get green; `//nolint` without a reason comment
-- `git commit` and `git push`, always: the user does both by hand (a hook blocks them). No branch changes unless the user asks
+- `git commit` and `git push`, always: the user does both by hand (a hook blocks them). No branch changes unless the user asks. The one standing exception is creating the group's branch at the start of a group (see "Sources of truth"). Never switch to another existing branch, merge, rebase, or delete a branch.
 
 ## Hooks you will meet
 

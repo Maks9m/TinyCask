@@ -6,15 +6,17 @@ Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, deci
 
 ## How to use this file
 
-1. Pick the next unchecked group whose dependencies are done.
+1. Pick the next unchecked group whose dependencies are done. Merge the previous group's pull request and update your local `main` first (`git switch main && git pull`).
 2. Start a fresh Claude Code session and say: **"Implement group G3 from ROADMAP.md."** `CLAUDE.md` tells Opus to read the group and the DD clauses and ARCHITECTURE sections it names.
+   - **Branch first.** Before any other change, Opus checks that the current branch is `main` and the working tree is clean, then runs `git switch -c <branch>` with the name in the group's **Branch** line. If it is not on `main`, the tree is dirty, or the branch already exists, it stops and asks you.
+   - **"Continue group G3 from part C"** means stay on the group's existing branch; Opus only checks that it is checked out.
 3. Opus works through the group's parts in order, runs `make check` as it goes, and closes the group **once**:
    - `fault-test-writer`, only if the group touches disk code;
    - then `invariant-reviewer`;
    - then `dod-verifier`.
 
    Small fixes between parts do not get their own review chain.
-4. When Opus reports done, run the group's **Verification Command** yourself, skim the diff, then commit (`G3: single commit path with group commit`).
+4. When Opus reports done, run the group's **Verification Command** yourself, skim the diff, then commit (`G3: single commit path with group commit`), push the branch and open a pull request into `main`.
 5. Clear the session before the next group.
 
 **Sizing.** A group is one area of the code, about 600–1,200 changed lines (production + tests), with one Verification Command. That is what one high-effort session handles well without the context degrading.
@@ -64,6 +66,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G1 — Recovery correctness (3 h)
 - [ ] Done
+- **Branch:** `fix/recovery-correctness`
 - **Goal:** Recovery decides from the bytes, never loses an acknowledged record and never trusts a file it did not fsync. Fixes midterm bugs H1, H2, H3 and sabotage 13.
 - **Read first:** DD 2.2.1, 2.4, 2.7.2, 2.8.2, 3.3 (scenarios 5–6), 3.4 ("Додатково"); ARCHITECTURE §3.1, §5.4, §6 (sealing), §13 (shared helpers, `reopen()` checks).
 - **Files/Packages Touched:** `internal/storage/` (`record.go`, `errors.go`, `scanner.go`, `segment.go`, `store.go`, new `classify.go`, tests); `internal/engine/` (`recovery.go`, `engine.go`, `options.go`, `errors.go`, `recovery_test.go`, `invariants_test.go`, `helpers_test.go`, `engine_test.go`).
@@ -102,6 +105,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G2 — Simulator crash model and one fault injector (2.5 h)
 - [ ] Done
+- **Branch:** `feature/simfs-crash-model`
 - **Goal:** The simulator can produce every failure DD 3.3 lists, one injector reaches every fault point, and crash tests chain a second failure.
 - **Read first:** DD 3.3, 3.5 (fault points); ARCHITECTURE §11, §13.
 - **Files/Packages Touched:** `internal/vfs/` (`vfs.go` doc comments), `internal/vfs/simfs/` (`faults.go`, `simfs.go`, `file.go`, tests), `internal/vfs/vfstest/`, test files in `internal/storage/` and `internal/engine/` (porting off the private `faultFS` doubles).
@@ -127,6 +131,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G3 — Commit path, group commit, concurrency and errors (3.5 h)
 - [ ] Done
+- **Branch:** `feature/group-commit`
 - **Goal:** One commit path owns the ordering rule and group commit, the interleavings that matter are deterministic tests, the read-only state has one owner, and every error leaving the engine is translated. Part of the scope extension (group commit).
 - **Read first:** DD 2.3 (all), 2.6, 2.7, 2.8.3; ARCHITECTURE §4 (`applyLocked`), §5.1–5.3, §5.6–5.7, §6, §8, §10.
 - **Files/Packages Touched:** `internal/engine/` (new `commit.go`, `engine.go`, `errors.go`, `options.go`, `stats.go`, `sync.go`, tests); `internal/storage/` (`store.go`, `errors.go`, tests); `internal/index/` (tests only).
@@ -163,6 +168,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G4 — Names, references, tooling, first properties (2.5 h)
 - [ ] Done
+- **Branch:** `refactor/names-and-tooling`
 - **Goal:** The code speaks the glossary, every comment cites a real clause, and mutation testing, fuzzing and property-based tests run in the workflow.
 - **Read first:** ARCHITECTURE §3.4, §13; DD 3.4, 3.5.
 - **Files/Packages Touched:** every package under `internal/` (renames and comments); `.golangci.yml`; `Makefile` (`mutate`, `fuzz`); `.github/workflows/ci.yml`; `go.mod`/`go.sum` (`pgregory.net/rapid`, test-only); `internal/storage/` and `internal/engine/` tests; new `MUTATION.md`.
@@ -197,6 +203,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G5 — Compactor (3.5 h)
 - [ ] Done
+- **Branch:** `feature/compactor`
 - **Goal:** DD 2.5 end to end (without the hint file), callable as `Engine.Compact`, crash-safe at every step and race-free with `Get`. Replaces T3.1 and T3.2.
 - **Read first:** DD 2.3.2.5, 2.5, 2.7.3, 3.3 (scenario 2); ARCHITECTURE §4 (`UpdateIfBatch`), §5.5, §6.
 - **Files/Packages Touched:** `internal/compactor/` (`compactor.go`, tests); `internal/engine/` (`compact.go`, tests); `internal/index/` (`UpdateIfBatch`, tests); `internal/storage/` (`SealedIDs`, temp-file helpers, tests).
@@ -224,6 +231,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G6 — Hint files, automatic trigger, core-size checkpoint (3 h)
 - [ ] Done
+- **Branch:** `feature/hint-files`
 - **Goal:** Startup reads hints instead of compaction outputs, with a safe fallback; compaction starts by itself; and we know whether the core reaches 3,000 lines. Part of the scope extension (hint files); replaces T3.3.
 - **Read first:** DD 2.2.2, 2.4.6, 2.5.4, 2.8, 3.4 (property 7), 4.4; ARCHITECTURE §3.2, §5.4 step 3, §5.5 steps 2 and 4, §12.
 - **Files/Packages Touched:** `internal/storage/` (new `hint.go`, `names.go`, tests, `FuzzDecodeHint`); `internal/compactor/` (hint writing); `internal/engine/` (`recovery.go` hint path, `compact.go` trigger, `options.go`, `stats.go`, tests).
@@ -249,6 +257,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G7 — RESP server and the `tinycask` binary (3.5 h)
 - [ ] Done
+- **Branch:** `feature/resp-server`
 - **Goal:** A runnable server speaking the DD's RESP2 subset, compatible with `redis-cli` and `redis-benchmark`. Replaces T3.4–T3.6.
 - **Read first:** DD 2.1, 2.1.1, 2.8; ARCHITECTURE §9, §12.
 - **Files/Packages Touched:** `internal/server/` (`resp.go`, `server.go`, `conn.go`, `commands.go`, tests, `FuzzParseRequest`); `cmd/tinycask/main.go`; `scripts/smoke.sh`; `Makefile` (`smoke`).
@@ -280,6 +289,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G8 — Proof: model and properties, coverage, fuzz hardening (3 h)
 - [ ] Done
+- **Branch:** `test/model-and-properties`
 - **Goal:** Evidence that the DD's guarantees hold for any input the generators produce, plus the coverage and fault-point targets. Replaces T4.1 and T4.4.
 - **Read first:** DD 2.7.1, 3.3, 3.4 (properties 1, 4, 8), 3.5, 3.6; ARCHITECTURE §13.
 - **Files/Packages Touched:** test files across `internal/` (`model_test.go`, property tests); `docs/design-doc.md` section 3.6 only (the traceability table; the hook will ask you); production code only to fix defects found, each with a regression test.
@@ -303,6 +313,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G9 — Benchmarks, report, documentation and release (3 h)
 - [ ] Done
+- **Branch:** `chore/benchmarks-and-release`
 - **Goal:** Numbers for DD 4.1 including both extensions, a README, docs that match the code, and a tagged release. Replaces T4.2, T4.3 and T4.5.
 - **Read first:** DD 4.1, 4.3, 4.4; ARCHITECTURE §13, §14.
 - **Files/Packages Touched:** `internal/engine/bench_test.go`; `scripts/bench.sh`; `Makefile` (`bench`, `bench-e2e`); `BENCHMARKS.md`; `README.md`; `ARCHITECTURE.md` and `docs/design-doc.md` **only for factual corrections, each confirmed by you**.
@@ -327,6 +338,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 
 ## G10 — Pre-final self-review (2.5 h)
 - [ ] Done
+- **Branch:** `test/self-review`
 - **Goal:** Run the Professor's grading process on ourselves before the final: fresh sabotages, a bug hunt for combinations, and a review of mutation survivors. Fixing only the midterm findings is not enough (midterm report, priority 5).
 - **Read first:** `MIDTERM_FEEDBACK.md` §12 (sabotage categories), §10 (negative-scenario matrix), §11; DD 3.6.
 - **Files/Packages Touched:** new `SELF_REVIEW.md`; test files across `internal/`; production code only to fix defects found, each with a regression test.
