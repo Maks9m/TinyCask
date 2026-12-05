@@ -1,8 +1,13 @@
 name: CI
 
+# Pushes to feature branches are covered by their pull request, so push runs
+# only on main; this avoids two full runs of the same commit.
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -90,8 +95,12 @@ jobs:
           name: fuzz-failures
           path: internal/**/testdata/fuzz/
 
+  # The slowest job (every mutant reruns its package's tests), so it gates
+  # pull requests into main (DD 3.5) and can be started by hand, but does
+  # not run again on the push to main after the merge.
   mutate:
     name: mutation testing (gremlins)
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
