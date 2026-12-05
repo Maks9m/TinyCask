@@ -10,7 +10,7 @@ MUTATE_WORKERS ?= 1
 # FUZZ narrows `make fuzz` to one target, e.g. `make fuzz FUZZ=FuzzScanLog`.
 FUZZ     ?= Fuzz.*
 
-.PHONY: build test lint cover fuzz mutate bench run check
+.PHONY: build test lint cover fuzz mutate bench run smoke check
 
 build:
 	$(GO) build ./...
@@ -51,6 +51,11 @@ bench:
 
 run:
 	$(GO) run ./cmd/tinycask -dir ./data
+
+# End-to-end check of bin/tinycask with redis-cli and redis-benchmark
+# (ARCHITECTURE §9, §12). Needs both tools; SMOKE_PORT picks the port.
+smoke:
+	./scripts/smoke.sh
 
 check: build
 	$(GO) vet ./...
