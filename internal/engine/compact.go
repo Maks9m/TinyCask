@@ -89,14 +89,26 @@ func (e *Engine) beginCompaction(stop context.CancelFunc) (compactor.Job, error)
 	if err := e.store.Roll(output + 1); err != nil {
 		return compactor.Job{}, e.translateWrite(fmt.Errorf("engine: compact: roll: %w", err))
 	}
+	// The roll sealed at least the old active segment, so there is an input.
+	inputs := e.store.SealedFiles()
+	if len(inputs) == 0 {
+		return compactor.Job{}, translate(errors.New("engine: compact: no sealed file after the roll"))
+	}
+	ids := make([]uint32, len(inputs))
+	for i, in := range inputs {
+		ids[i] = in.ID
+	}
 	// Under e.mu with closed false, so this Add happens before Close's Wait.
 	e.compactions.Add(1)
 	e.stopCompaction = stop
 	return compactor.Job{
-		Store:     e.store,
-		Index:     e.keydir,
-		Output:    output,
-		Inputs:    e.store.SealedIDs(),
+		Store:  e.store,
+		Index:  e.keydir,
+		Output: output,
+		// A window of adjacent files: its interval is the union of the
+		// first and the last (DD 2.5.2).
+		Interval:  inputs[0].Interval().Union(inputs[len(inputs)-1].Interval()),
+		Inputs:    ids,
 		AfterCopy: e.opts.afterCopy,
 		AfterSwap: e.opts.afterSwap,
 	}, nil
@@ -107,6 +119,10 @@ func (e *Engine) beginCompaction(stop context.CancelFunc) (compactor.Job, error)
 // no append lands between the read and the store. liveBytes needs no
 // update: a swap points a key at a copy of the same size (ARCHITECTURE §4).
 // Done comes last, after mu is released: Close waits for it.
+//
+// TODO(G6b part E): move the swapped bytes into the output's file counters
+// and delete the window's (ARCHITECTURE §5.5 step 7). Until then the
+// counters are exact only after Open.
 func (e *Engine) endCompaction() {
 	defer e.compactions.Done()
 	e.mu.Lock()

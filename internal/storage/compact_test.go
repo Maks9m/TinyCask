@@ -30,9 +30,17 @@ func newCompactStore(tb testing.TB) (*Store, *simfs.SimFS, string) {
 	return s, fsys, dir
 }
 
+// testIv is the interval of newCompactStore's sealed files 1 and 2.
+func testIv() Interval { return Interval{Lo: 1, Hi: 2} }
+
+// testOutput is the compaction output of newCompactStore's sealed files:
+// interval [1, 2], ID 3.
+func testOutput() FileName { return CompactFile(testIv(), 3) }
+
 func TestStore_CompactSealedIDsExcludesActive(t *testing.T) {
 	s, _, _ := newCompactStore(t)
 	assert.Equal(t, []uint32{1, 2}, s.SealedIDs())
+	assert.Equal(t, []FileName{{Kind: KindSegment, ID: 1}, {Kind: KindSegment, ID: 2}}, s.SealedFiles())
 }
 
 // TestStore_CompactScannerReadsSealedFile: the scanner sees the file's
@@ -69,7 +77,7 @@ func TestStore_CompactScannerStopsAfterDrop(t *testing.T) {
 func TestStore_CompactOutputCommitOrder(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
 	mark := len(fsys.Log())
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	off, err := out.Append(testFrame(t, "a", 3))
 	require.NoError(t, err)
@@ -77,7 +85,7 @@ func TestStore_CompactOutputCommitOrder(t *testing.T) {
 	require.NoError(t, out.Commit())
 	require.NoError(t, out.Abort(), "Abort after Commit keeps the output")
 
-	tmpName, dataName := CompactTmpName(3), CompactName(3)
+	tmpName, dataName := CompactTmpName(testIv(), 3), CompactName(testIv(), 3)
 	assert.Equal(t, []string{
 		"create " + tmpName,
 		"write " + tmpName,
@@ -89,15 +97,21 @@ func TestStore_CompactOutputCommitOrder(t *testing.T) {
 	assert.Contains(t, listDir(t, fsys, dir), dataName)
 
 	require.NoError(t, s.Register(out.Name()))
-	assert.Equal(t, []uint32{1, 2, 3}, s.SealedIDs())
+	// Until the window is dropped, the output [1, 2] sits between its two
+	// inputs: ties on Lo are broken by Hi.
+	assert.Equal(t, []uint32{1, 3, 2}, s.SealedIDs())
+	require.NoError(t, s.Drop([]uint32{1, 2}))
+	assert.Equal(t, []FileName{testOutput()}, s.SealedFiles())
 }
 
 func TestStore_CompactOutputRefusesBadIDs(t *testing.T) {
 	s, _, _ := newCompactStore(t)
 	for _, id := range []uint32{2, 4, 5} {
-		_, err := s.CreateCompactOutput(id)
+		_, err := s.CreateCompactOutput(CompactFile(Interval{Lo: 1, Hi: 1}, id))
 		require.ErrorIs(t, err, ErrSegmentOrder, "id %d", id)
 	}
+	_, err := s.CreateCompactOutput(FileName{Kind: KindSegment, ID: 3})
+	require.Error(t, err, "an output must be a compact_ name")
 }
 
 // TestFault_CompactOutput (DD 2.5.7): a failed Sync or SyncDir damages the
@@ -121,7 +135,7 @@ func TestFault_CompactOutput(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s, fsys, dir := newCompactStore(t)
-			out, err := s.CreateCompactOutput(3)
+			out, err := s.CreateCompactOutput(testOutput())
 			require.NoError(t, err)
 			fsys.FailNth(c.op, c.n, errInjected)
 			_, err = out.Append(testFrame(t, "a", 3))
@@ -134,8 +148,8 @@ func TestFault_CompactOutput(t *testing.T) {
 			require.NoError(t, out.Abort(), "Abort is idempotent")
 
 			names := listDir(t, fsys, dir)
-			assert.Equal(t, c.wantTmp, slices.Contains(names, CompactTmpName(3)), "tmp present")
-			assert.Equal(t, c.wantData, slices.Contains(names, CompactName(3)), "data present")
+			assert.Equal(t, c.wantTmp, slices.Contains(names, CompactTmpName(testIv(), 3)), "tmp present")
+			assert.Equal(t, c.wantData, slices.Contains(names, CompactName(testIv(), 3)), "data present")
 		})
 	}
 }
@@ -144,7 +158,7 @@ func TestFault_CompactOutput(t *testing.T) {
 // vfs.ErrNoSpace in the chain and leaves the Store writable.
 func TestFault_CompactOutputNoSpace(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	used := int64(0)
 	for _, n := range listDir(t, fsys, dir) {
@@ -158,7 +172,7 @@ func TestFault_CompactOutputNoSpace(t *testing.T) {
 	require.Error(t, err, "a failed output takes no more appends")
 	require.Error(t, out.Commit(), "a failed output cannot be committed")
 	require.NoError(t, out.Abort())
-	assert.NotContains(t, listDir(t, fsys, dir), CompactTmpName(3))
+	assert.NotContains(t, listDir(t, fsys, dir), CompactTmpName(testIv(), 3))
 }
 
 // TestFault_CompactOutputShortWrite (DD 2.5.7): a Write that returns fewer
@@ -166,7 +180,7 @@ func TestFault_CompactOutputNoSpace(t *testing.T) {
 // appends and Abort removes the .tmp.
 func TestFault_CompactOutputShortWrite(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	fsys.FailNthPartial(simfs.OpWrite, 1, nil, 4)
 	_, err = out.Append(testFrame(t, "a", 3))
@@ -174,7 +188,7 @@ func TestFault_CompactOutputShortWrite(t *testing.T) {
 	assert.True(t, s.Writable())
 	require.Error(t, out.Commit(), "a short output cannot be committed")
 	require.NoError(t, out.Abort())
-	assert.NotContains(t, listDir(t, fsys, dir), CompactTmpName(3))
+	assert.NotContains(t, listDir(t, fsys, dir), CompactTmpName(testIv(), 3))
 }
 
 // TestFault_CompactOutputAbortErrors (DD 2.5.7, DD 2.4.2): a failed Close and
@@ -182,7 +196,7 @@ func TestFault_CompactOutputShortWrite(t *testing.T) {
 // afterwards, and the stray .tmp is left for recovery to delete.
 func TestFault_CompactOutputAbortErrors(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	closeErr := errors.New("close failed")
 	removeErr := errors.New("remove failed")
@@ -192,7 +206,7 @@ func TestFault_CompactOutputAbortErrors(t *testing.T) {
 	require.ErrorIs(t, err, closeErr)
 	require.ErrorIs(t, err, removeErr)
 	require.NoError(t, out.Abort(), "Abort is idempotent even after failing")
-	assert.Contains(t, listDir(t, fsys, dir), CompactTmpName(3), "the failed remove leaves the .tmp")
+	assert.Contains(t, listDir(t, fsys, dir), CompactTmpName(testIv(), 3), "the failed remove leaves the .tmp")
 	assert.True(t, s.Writable())
 }
 
@@ -200,7 +214,7 @@ func TestFault_CompactOutputAbortErrors(t *testing.T) {
 // compaction output (DD 2.7.3).
 func TestStore_CompactOutputRefusedWhenDamaged(t *testing.T) {
 	s, fsys, _ := newCompactStore(t)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	fsys.FailNth(simfs.OpSync, 1, errInjected)
 	require.Error(t, s.SyncActive())
@@ -209,6 +223,6 @@ func TestStore_CompactOutputRefusedWhenDamaged(t *testing.T) {
 	_, err = out.Append(testFrame(t, "a", 3))
 	require.ErrorIs(t, err, ErrStoreDamaged)
 	require.NoError(t, out.Abort())
-	_, err = s.CreateCompactOutput(3)
+	_, err = s.CreateCompactOutput(testOutput())
 	require.ErrorIs(t, err, ErrStoreDamaged)
 }

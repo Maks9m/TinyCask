@@ -177,6 +177,10 @@ func TestStore_RollRejectsBadIDs(t *testing.T) {
 	require.NoError(t, s.Roll(9), "gaps between IDs are normal")
 }
 
+// earlierCompact is the compaction output earlierRun leaves: ID 3, with an
+// interval [0, 0] that overlaps neither segment.
+func earlierCompact() FileName { return CompactFile(Interval{Lo: 0, Hi: 0}, 3) }
+
 // earlierRun leaves what a previous run would: seg 1, seg 2 and compact 3,
 // one record each. It returns the three records in ID order.
 func earlierRun(tb testing.TB, ffs *simfs.SimFS, dir string) (f1, f2, f3 []byte) {
@@ -189,7 +193,7 @@ func earlierRun(tb testing.TB, ffs *simfs.SimFS, dir string) (f1, f2, f3 []byte)
 	appendFrame(tb, first, f2, 2)
 	require.NoError(tb, first.Close())
 	f3 = testFrame(tb, "three", 0)
-	cf, err := ffs.Create(filepath.Join(dir, CompactName(3)))
+	cf, err := ffs.Create(filepath.Join(dir, earlierCompact().String()))
 	require.NoError(tb, err)
 	_, err = cf.Write(f3)
 	require.NoError(tb, err)
@@ -210,7 +214,7 @@ func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 	assert.Equal(t, []string{"open " + SegmentName(2), "sync " + SegmentName(2)},
 		opsSince(ffs, mark),
 		"DD 2.7.2: Register seals by syncing first, so replayed bytes are durable")
-	require.NoError(t, s.Register(FileName{Kind: KindCompact, ID: 3}))
+	require.NoError(t, s.Register(earlierCompact()))
 	require.NoError(t, s.CreateActive(4))
 
 	for id, want := range map[uint32][]byte{1: f1, 2: f2, 3: f3} {

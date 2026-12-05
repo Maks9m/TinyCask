@@ -24,8 +24,11 @@ type Index interface {
 type Job struct {
 	Store *storage.Store
 	Index Index
-	// Output is M, the reserved ID of compact_<M>.data.
+	// Output is M, the reserved ID of compact_<Lo>_<Hi>_<M>.data.
 	Output uint32
+	// Interval is [Lo, Hi], the union of the inputs' intervals: the place
+	// the output takes in replay order (DD 2.1, Storage item 8).
+	Interval storage.Interval
 	// Inputs are all sealed files, ascending, every one below Output
 	// (DD 2.5.1). A merge never takes a subset: dropped tombstones would
 	// resurrect keys from the files left out.
@@ -85,7 +88,7 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("compactor: %w", err)
 	}
-	out, err := job.Store.CreateCompactOutput(job.Output)
+	out, err := job.Store.CreateCompactOutput(job.OutputName())
 	if err != nil {
 		return Result{}, fmt.Errorf("compactor: %w", err)
 	}
@@ -124,11 +127,19 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	return res, nil
 }
 
+// OutputName is the file the merge commits, compact_<Lo>_<Hi>_<M>.data.
+func (job Job) OutputName() storage.FileName {
+	return storage.CompactFile(job.Interval, job.Output)
+}
+
 // check rejects a job that would break the merge rules (DD 2.5.1). The
 // engine builds jobs correctly, so a failure here is a bug.
 func (job Job) check() error {
 	if job.Store == nil || job.Index == nil {
 		return errors.New("compactor: job has no store or index")
+	}
+	if iv := job.Interval; iv.Lo > iv.Hi || iv.Hi >= job.Output {
+		return fmt.Errorf("compactor: interval %v of output %d breaks lo <= hi < id (DD 2.1)", iv, job.Output)
 	}
 	for i, id := range job.Inputs {
 		if id >= job.Output {
@@ -217,6 +228,7 @@ func hintEntry(s index.Swap) storage.HintEntry {
 	return storage.HintEntry{
 		Key:         s.Key,
 		Timestamp:   s.Entry.Timestamp,
+		Type:        storage.TypePut,
 		ValueSize:   s.Entry.ValueSize,
 		ValueOffset: s.Entry.ValueOffset,
 	}

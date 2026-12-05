@@ -19,13 +19,17 @@ type hintRule string
 const (
 	hintShortFile    hintRule = "file shorter than header and trailer"
 	hintHeaderMagic  hintRule = "bad header magic"
+	hintOldVersion   hintRule = "retired hint format v1"
 	hintHeaderCRC    hintRule = "header checksum mismatch"
 	hintDataID       hintRule = "data file ID mismatch"
+	hintInterval     hintRule = "interval differs from the data file name"
 	hintDataSize     hintRule = "data file size mismatch"
 	hintTrailerMagic hintRule = "bad trailer magic"
 	hintTrailerCRC   hintRule = "trailer checksum mismatch"
 	hintShortEntry   hintRule = "entry cut by the trailer"
 	hintEmptyKey     hintRule = "entry with an empty key"
+	hintEntryType    hintRule = "entry with an unknown type"
+	hintTombValue    hintRule = "tombstone entry with a value"
 	hintEntryCRC     hintRule = "entry checksum mismatch"
 	hintTiling       hintRule = "entries do not tile the data file"
 	hintEntryCount   hintRule = "entry count mismatch"
@@ -58,13 +62,14 @@ func badHint(rule hintRule, format string, args ...any) error {
 	return &hintError{rule: rule, detail: fmt.Sprintf(format, args...)}
 }
 
-// ReadHint checks hint file f against data file dataID of dataSize bytes
-// and calls fn for every entry in file order (ARCHITECTURE §3.2). It reads
-// in bounded chunks and never sizes a buffer from a length it has not
-// checked against the bytes left in the hint (DD 2.2.1, invariant 10).
+// ReadHint checks hint file f against data file data of dataSize bytes and
+// calls fn for every entry in file order (ARCHITECTURE §3.2). It reads in
+// bounded chunks and never sizes a buffer from a length it has not checked
+// against the bytes left in the hint (DD 2.2.1, ARCHITECTURE §9).
 //
 // Every trust rule of DD 2.4.6 is applied: magic and CRC of header and
-// trailer, DataFileID and DataFileSize, each entry's CRC and non-empty key,
+// trailer, DataFileID, interval and DataFileSize against data, each entry's
+// CRC, non-empty key, Type 1 or 2 and a zero ValSize for a tombstone,
 // entries tiling the data file from 0 to dataSize, and EntryCount. Any
 // failure, a read error included, wraps ErrBadHint. An error from fn is
 // returned unchanged.
@@ -73,23 +78,23 @@ func badHint(rule hintRule, format string, args ...any) error {
 // fn may have seen entries of a hint that is then rejected: the caller
 // keeps them aside until ReadHint returns nil. HintEntry.Key aliases an
 // internal buffer and is valid only during the call.
-func ReadHint(f vfs.File, dataID uint32, dataSize int64, fn func(HintEntry) error) error {
+func ReadHint(f vfs.File, data FileName, dataSize int64, fn func(HintEntry) error) error {
 	size, err := f.Size()
 	if err != nil {
 		return &hintError{rule: hintReadFailed, detail: "size", cause: err}
 	}
-	return readHint(f, size, dataID, dataSize, DefaultScanChunkSize, fn)
+	return readHint(f, size, data, dataSize, DefaultScanChunkSize, fn)
 }
 
 // readHint is ReadHint over any ReaderAt of size bytes, so fuzzing and unit
 // tests can use small chunks without a file.
-func readHint(r io.ReaderAt, size int64, dataID uint32, dataSize int64, chunk int,
+func readHint(r io.ReaderAt, size int64, data FileName, dataSize int64, chunk int,
 	fn func(HintEntry) error,
 ) error {
 	if size < HintHeaderSize+HintTrailerSize {
 		return badHint(hintShortFile, "%d bytes", size)
 	}
-	count, err := checkHintEnds(r, size, dataID, dataSize)
+	count, err := checkHintEnds(r, size, data, dataSize)
 	if err != nil {
 		return err
 	}
@@ -122,19 +127,25 @@ func readHint(r io.ReaderAt, size int64, dataID uint32, dataSize int64, chunk in
 
 // checkHintEnds verifies the header against the data file and the trailer,
 // and returns the trailer's entry count.
-func checkHintEnds(r io.ReaderAt, size int64, dataID uint32, dataSize int64) (uint32, error) {
+func checkHintEnds(r io.ReaderAt, size int64, data FileName, dataSize int64) (uint32, error) {
 	var hdr [HintHeaderSize]byte
 	if err := readExact(r, hdr[:], 0); err != nil {
 		return 0, err
 	}
-	switch {
-	case string(hdr[:hintMagicLen]) != hintMagic:
-		return 0, badHint(hintHeaderMagic, "%q", hdr[:hintMagicLen])
+	switch magic := string(hdr[:hintMagicLen]); {
+	case magic == hintMagicV1:
+		return 0, badHint(hintOldVersion, "%q is no longer trusted (DD 2.2.2)", magic)
+	case magic != hintMagic:
+		return 0, badHint(hintHeaderMagic, "%q", magic)
 	case crc32.ChecksumIEEE(hdr[:hdrCRC]) != binary.LittleEndian.Uint32(hdr[hdrCRC:]):
 		return 0, badHint(hintHeaderCRC, "header")
 	}
-	if id := binary.LittleEndian.Uint32(hdr[hdrDataID:]); id != dataID {
-		return 0, badHint(hintDataID, "hint is for file %d, not %d", id, dataID)
+	if id := binary.LittleEndian.Uint32(hdr[hdrDataID:]); id != data.ID {
+		return 0, badHint(hintDataID, "hint is for file %d, not %d", id, data.ID)
+	}
+	got := Interval{Lo: binary.LittleEndian.Uint32(hdr[hdrLo:]), Hi: binary.LittleEndian.Uint32(hdr[hdrHi:])}
+	if want := data.Interval(); got != want {
+		return 0, badHint(hintInterval, "hint says %v, %s says %v", got, data, want)
 	}
 	if ds := binary.LittleEndian.Uint64(hdr[hdrDataSize:]); dataSize < 0 || ds != uint64(dataSize) {
 		return 0, badHint(hintDataSize, "hint says %d bytes, data file is %d", ds, dataSize)
@@ -216,12 +227,20 @@ func (c *hintChunks) entry(off int64) (HintEntry, int64, error) {
 	if sum := crc32.ChecksumIEEE(ent[entTimestamp:]); sum != binary.LittleEndian.Uint32(ent[entCRC:]) {
 		return HintEntry{}, 0, badHint(hintEntryCRC, "entry at %d", off)
 	}
-	return HintEntry{
+	e := HintEntry{
 		Key:         ent[entKey:n:n],
 		Timestamp:   binary.LittleEndian.Uint64(ent[entTimestamp:]),
+		Type:        RecordType(ent[entType]),
 		ValueSize:   binary.LittleEndian.Uint32(ent[entValueSize:]),
 		ValueOffset: int64(binary.LittleEndian.Uint64(ent[entValueOffset:])), // negative is caught by tile
-	}, n, nil
+	}
+	switch {
+	case !e.Type.Valid():
+		return HintEntry{}, 0, badHint(hintEntryType, "entry at %d has type %d", off, e.Type)
+	case e.Type == TypeDelete && e.ValueSize != 0:
+		return HintEntry{}, 0, badHint(hintTombValue, "entry at %d has %d value bytes", off, e.ValueSize)
+	}
+	return e, n, nil
 }
 
 // window returns bytes [off, off+n); n is already checked against end.

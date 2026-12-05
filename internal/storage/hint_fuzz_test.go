@@ -12,29 +12,37 @@ import (
 // never panics, never allocates from a claimed length, rejects only with
 // ErrBadHint, and that a hint it trusts re-encodes to the same bytes.
 //
-// The data file's ID and size come from the input's own header, so the
-// fuzzer reaches the entry checks instead of stopping at the header. The
-// chunk is small to exercise the window refills.
+// The data file's ID, interval and size come from the input's own header,
+// so the fuzzer reaches the entry checks instead of stopping at the
+// header. The chunk is small to exercise the window refills.
 func FuzzDecodeHint(f *testing.F) {
 	const (
 		maxAlloc = 1 << 20 // heap counters are process-wide: 1 MiB of slack
 		chunk    = 37
 	)
-	golden := readGolden(f, "hint_v1.hex")
+	golden := readGolden(f, "hint_v2.hex")
 	f.Add(golden)
 	f.Add(golden[:len(golden)-1])
 	f.Add(golden[:HintHeaderSize+HintTrailerSize])
 	var empty HintWriter
-	f.Add(empty.Finish(1, 0))
+	f.Add(empty.Finish(CompactFile(Interval{Lo: 1, Hi: 1}, 2), 0))
 	for _, c := range trustRuleCases() {
 		f.Add(c.edit(bytes.Clone(golden)))
 	}
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		dataID, dataSize := uint32(0), int64(0)
+		var (
+			dataFile FileName
+			dataSize int64
+		)
 		if len(data) >= HintHeaderSize {
-			dataID = binary.LittleEndian.Uint32(data[hdrDataID:])
+			dataFile = FileName{
+				Kind: KindCompact,
+				ID:   binary.LittleEndian.Uint32(data[hdrDataID:]),
+				Lo:   binary.LittleEndian.Uint32(data[hdrLo:]),
+				Hi:   binary.LittleEndian.Uint32(data[hdrHi:]),
+			}
 			// Negative when the top bit is set: readHint must reject it.
 			dataSize = int64(binary.LittleEndian.Uint64(data[hdrDataSize:]))
 		}
@@ -43,8 +51,9 @@ func FuzzDecodeHint(f *testing.F) {
 			err error
 		)
 		allocated := heapBytes(func() {
-			err = readHint(bytes.NewReader(data), int64(len(data)), dataID, dataSize, chunk, func(e HintEntry) error {
-				got = append(got, HintEntry{Key: bytes.Clone(e.Key), Timestamp: e.Timestamp, ValueSize: e.ValueSize, ValueOffset: e.ValueOffset})
+			err = readHint(bytes.NewReader(data), int64(len(data)), dataFile, dataSize, chunk, func(e HintEntry) error {
+				e.Key = bytes.Clone(e.Key)
+				got = append(got, e)
 				return nil
 			})
 		})
@@ -58,6 +67,6 @@ func FuzzDecodeHint(f *testing.F) {
 		for _, e := range got {
 			require.NoError(t, w.Add(e), "a trusted entry must be writable")
 		}
-		require.Equal(t, data, w.Finish(dataID, dataSize), "a trusted hint must re-encode to the same bytes")
+		require.Equal(t, data, w.Finish(dataFile, dataSize), "a trusted hint must re-encode to the same bytes")
 	})
 }

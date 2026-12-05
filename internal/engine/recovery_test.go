@@ -84,8 +84,10 @@ func TestReopen_NewActiveSegmentIsMaxPlusOne(t *testing.T) {
 		{"empty directory", nil, firstSegmentID},
 		{"single segment", []storage.FileName{seg(5)}, 6},
 		{"gap in IDs", []storage.FileName{seg(2), seg(9)}, 10},
-		{"leftover tmp keeps IDs growing", []storage.FileName{seg(3), tmp(7)}, 8},
-		{"compaction output only", []storage.FileName{compact(4)}, 5},
+		{"leftover tmp keeps IDs growing", []storage.FileName{seg(3), tmp(1, 2, 7)}, 8},
+		{"compaction output only", []storage.FileName{compact(1, 3, 4)}, 5},
+		// DD 2.4.7: the output's ID is above the segment after its window.
+		{"output ID above the last segment", []storage.FileName{compact(1, 4, 9), seg(5)}, 10},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,9 +119,9 @@ func TestRecover_FileIDsExhausted(t *testing.T) {
 func TestRecover_DeletesTmpFiles(t *testing.T) {
 	fsys := simfs.New()
 	writeDataFile(t, fsys, testDir, seg(1).String(), false, putRec("a", "1"))
-	writeDataFile(t, fsys, testDir, tmp(2).String(), false, putRec("a", "from unfinished compaction"))
-	appendBytes(t, fsys, testDir, tmp(2).String(), []byte("half a record"))
-	writeDataFile(t, fsys, testDir, tmp(5).String(), false)
+	writeDataFile(t, fsys, testDir, tmp(1, 1, 2).String(), false, putRec("a", "from unfinished compaction"))
+	appendBytes(t, fsys, testDir, tmp(1, 1, 2).String(), []byte("half a record"))
+	writeDataFile(t, fsys, testDir, tmp(1, 4, 5).String(), false)
 
 	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assertValue(t, e, "a", "1")
@@ -128,12 +130,13 @@ func TestRecover_DeletesTmpFiles(t *testing.T) {
 
 func TestRecover_SupersedeRule(t *testing.T) {
 	fsys := simfs.New()
-	// Hand-built: two compaction outputs, older and newer segments around them.
+	// Hand-built: two full merges, the second containing the first, with
+	// older and newer segments around them (DD 2.4.2).
 	writeDataFile(t, fsys, testDir, seg(1).String(), true, putRec("a", "a1"), putRec("old", "o1"), putRec("resurrect", "r1"))
-	writeDataFile(t, fsys, testDir, compact(2).String(), true, putRec("a", "a2"), putRec("old", "o2"))
+	writeDataFile(t, fsys, testDir, compact(1, 1, 2).String(), true, putRec("a", "a2"), putRec("old", "o2"))
 	writeDataFile(t, fsys, testDir, seg(3).String(), true, putRec("a", "a3"))
 	writeDataFile(t, fsys, testDir, seg(4).String(), true, delRec("resurrect"), putRec("b", "b4"))
-	writeDataFile(t, fsys, testDir, compact(5).String(), true, putRec("a", "a5"), putRec("b", "b4"))
+	writeDataFile(t, fsys, testDir, compact(1, 4, 5).String(), true, putRec("a", "a5"), putRec("b", "b4"))
 	writeDataFile(t, fsys, testDir, seg(6).String(), true, putRec("keep", "k6"), delRec("b"))
 	// The newest segment was never synced, as after a crash: recovery must
 	// sync it before Open returns (DD 2.4.5).
@@ -141,8 +144,8 @@ func TestRecover_SupersedeRule(t *testing.T) {
 
 	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assert.Equal(t, []string{
-		lockFileName, compact(5).String(), seg(6).String(), seg(7).String(), seg(8).String(),
-	}, mustList(t, fsys, testDir), "every file below compact_5 must be deleted")
+		lockFileName, compact(1, 4, 5).String(), seg(6).String(), seg(7).String(), seg(8).String(),
+	}, mustList(t, fsys, testDir), "every file inside [1, 4] must be deleted")
 	assertValue(t, e, "a", "a7")
 	assertValue(t, e, "keep", "k6")
 	for _, gone := range []string{"b", "old", "resurrect"} {
@@ -217,10 +220,10 @@ func TestRecover_DamageInsideHighestFileFailsOpen(t *testing.T) {
 // damage (DD 2.4.4).
 func TestRecover_TornTailInCompactFileFailsOpen(t *testing.T) {
 	fsys := simfs.New()
-	size := writeDataFile(t, fsys, testDir, compact(3).String(), true, putRec("a", "1"))
-	appendBytes(t, fsys, testDir, compact(3).String(), damageByRule(t, "short payload").bytes)
+	size := writeDataFile(t, fsys, testDir, compact(1, 2, 3).String(), true, putRec("a", "1"))
+	appendBytes(t, fsys, testDir, compact(1, 2, 3).String(), damageByRule(t, "short payload").bytes)
 
-	msg := requireOpenCorrupt(t, fsys, compact(3).String(), size)
+	msg := requireOpenCorrupt(t, fsys, compact(1, 2, 3).String(), size)
 	assert.Contains(t, msg, "torn tail in a compact file")
 }
 
@@ -347,7 +350,7 @@ func TestRecover_CorruptLowerFileFailsOpen(t *testing.T) {
 	threeFiles := func(tb testing.TB, fsys vfs.FS) int64 {
 		size := writeDataFile(tb, fsys, testDir, seg(1).String(), true, putRec("a", "aaaa"), putRec("b", "bbbb"))
 		writeDataFile(tb, fsys, testDir, seg(2).String(), true, putRec("c", "cccc"))
-		writeDataFile(tb, fsys, testDir, tmp(3).String(), false, putRec("x", "unfinished"))
+		writeDataFile(tb, fsys, testDir, tmp(1, 2, 3).String(), false, putRec("x", "unfinished"))
 		return size
 	}
 	var tests []corruptCase
@@ -384,7 +387,8 @@ func TestRecover_CorruptLowerFileFailsOpen(t *testing.T) {
 func TestRecover_DuplicateFileIDFailsOpen(t *testing.T) {
 	fsys := simfs.New()
 	writeDataFile(t, fsys, testDir, seg(3).String(), true, putRec("a", "1"))
-	writeDataFile(t, fsys, testDir, compact(3).String(), true, putRec("a", "2"))
+	// [1, 2] does not hold [3, 3], so both survive with the same ID.
+	writeDataFile(t, fsys, testDir, compact(1, 2, 3).String(), true, putRec("a", "2"))
 	before := snapshot(t, fsys, testDir)
 
 	_, err := Open(fsys, testDir, testOptions(limits{}))
@@ -412,7 +416,7 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 			fsys := simfs.New()
 			h, last, goodSize := buildMultiSegment(t, fsys, testDir)
 			appendBytes(t, fsys, testDir, last, []byte("torn tail bytes"))
-			writeDataFile(t, fsys, testDir, tmp(99).String(), false, putRec("x", "unfinished"))
+			writeDataFile(t, fsys, testDir, tmp(1, 2, 99).String(), false, putRec("x", "unfinished"))
 			before := snapshot(t, fsys, testDir)
 
 			fsys.FailNth(tc.op, 1, nil)
@@ -427,7 +431,7 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 			e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 			h.check(t, e)
 			assert.Equal(t, goodSize, fileSize(t, fsys, testDir, last))
-			assert.NotContains(t, mustList(t, fsys, testDir), tmp(99).String())
+			assert.NotContains(t, mustList(t, fsys, testDir), tmp(1, 2, 99).String())
 		})
 	}
 }
@@ -524,7 +528,7 @@ func TestReopen_OnOSFS(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	h, last, goodSize := buildMultiSegment(t, fsys, dir)
 	appendBytes(t, fsys, dir, last, damageByRule(t, "checksum mismatch").bytes)
-	writeDataFile(t, fsys, dir, tmp(99).String(), false)
+	writeDataFile(t, fsys, dir, tmp(1, 2, 99).String(), false)
 
 	e := reopen(t, fsys, nil, dir, testOptions(limits{}))
 	h.check(t, e)

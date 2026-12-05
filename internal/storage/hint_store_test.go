@@ -19,25 +19,26 @@ import (
 func committedOutput(tb testing.TB) (*Store, *simfs.SimFS, string, *CompactOutput, *HintWriter) {
 	tb.Helper()
 	s, fsys, dir := newCompactStore(tb)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(tb, err)
 	off, err := out.Append(testFrame(tb, "a", 3))
 	require.NoError(tb, err)
 	require.NoError(tb, out.Commit())
 	w := &HintWriter{}
-	require.NoError(tb, w.Add(HintEntry{Key: []byte("a"), Timestamp: 1, ValueSize: 3, ValueOffset: ValueOffset(off, 1)}))
+	require.NoError(tb, w.Add(HintEntry{Key: []byte("a"), Timestamp: 1, Type: TypePut, ValueSize: 3, ValueOffset: ValueOffset(off, 1)}))
 	return s, fsys, dir, out, w
 }
 
-// readHintFile runs ReadHint on dir's hint for data file id of dataSize.
-func readHintFile(tb testing.TB, fsys *simfs.SimFS, dir string, id uint32, dataSize int64) ([]HintEntry, error) {
+// readHintFile runs ReadHint on dir's hint for data file data of dataSize.
+func readHintFile(tb testing.TB, fsys *simfs.SimFS, dir string, data FileName, dataSize int64) ([]HintEntry, error) {
 	tb.Helper()
-	f, err := fsys.Open(filepath.Join(dir, HintName(id)))
+	f, err := fsys.Open(filepath.Join(dir, data.WithKind(KindHint).String()))
 	require.NoError(tb, err)
 	defer func() { require.NoError(tb, f.Close()) }()
 	var got []HintEntry
-	err = ReadHint(f, id, dataSize, func(e HintEntry) error {
-		got = append(got, HintEntry{Key: slices.Clone(e.Key), Timestamp: e.Timestamp, ValueSize: e.ValueSize, ValueOffset: e.ValueOffset})
+	err = ReadHint(f, data, dataSize, func(e HintEntry) error {
+		e.Key = slices.Clone(e.Key)
+		got = append(got, e)
 		return nil
 	})
 	return got, err
@@ -50,7 +51,7 @@ func TestStore_HintWriteOrder(t *testing.T) {
 	s, fsys, dir, out, w := committedOutput(t)
 	mark := len(fsys.Log())
 	require.NoError(t, out.WriteHint(w))
-	tmp, final := HintTmpName(3), HintName(3)
+	tmp, final := HintTmpName(testIv(), 3), HintName(testIv(), 3)
 	assert.Equal(t, []string{
 		"create " + tmp,
 		"write " + tmp,
@@ -61,19 +62,19 @@ func TestStore_HintWriteOrder(t *testing.T) {
 	}, opsSince(fsys, mark))
 	assert.True(t, s.Writable())
 
-	got, err := readHintFile(t, fsys, dir, 3, out.Size())
+	got, err := readHintFile(t, fsys, dir, out.Name(), out.Size())
 	require.NoError(t, err)
-	assert.Equal(t, []HintEntry{{Key: []byte("a"), Timestamp: 1, ValueSize: 3, ValueOffset: HeaderSize + 1}}, got)
+	assert.Equal(t, []HintEntry{{Key: []byte("a"), Timestamp: 1, Type: TypePut, ValueSize: 3, ValueOffset: HeaderSize + 1}}, got)
 }
 
 // TestStore_HintRefusedBeforeCommit: a hint never exists for an output
 // that is not yet compact_<M>.data.
 func TestStore_HintRefusedBeforeCommit(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
-	out, err := s.CreateCompactOutput(3)
+	out, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	require.Error(t, out.WriteHint(&HintWriter{}))
-	assert.NotContains(t, listDir(t, fsys, dir), HintTmpName(3))
+	assert.NotContains(t, listDir(t, fsys, dir), HintTmpName(testIv(), 3))
 	require.NoError(t, out.Abort())
 }
 
@@ -100,7 +101,7 @@ func TestFault_HintWrite(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s, fsys, dir, out, w := committedOutput(t)
-			dataBefore := diskSize(t, fsys, filepath.Join(dir, CompactName(3)))
+			dataBefore := diskSize(t, fsys, filepath.Join(dir, CompactName(testIv(), 3)))
 			if c.partial > 0 {
 				fsys.FailNthPartial(c.op, 1, errInjected, c.partial)
 			} else {
@@ -115,9 +116,9 @@ func TestFault_HintWrite(t *testing.T) {
 			}
 
 			names := listDir(t, fsys, dir)
-			assert.NotContains(t, names, HintTmpName(3), "no .hint.tmp is left behind")
-			assert.Equal(t, c.wantHint, slices.Contains(names, HintName(3)), "hint present")
-			assert.Equal(t, dataBefore, diskSize(t, fsys, filepath.Join(dir, CompactName(3))), "data file untouched")
+			assert.NotContains(t, names, HintTmpName(testIv(), 3), "no .hint.tmp is left behind")
+			assert.Equal(t, c.wantHint, slices.Contains(names, HintName(testIv(), 3)), "hint present")
+			assert.Equal(t, dataBefore, diskSize(t, fsys, filepath.Join(dir, CompactName(testIv(), 3))), "data file untouched")
 		})
 	}
 }
@@ -133,7 +134,7 @@ func TestFault_HintWriteCleanupFails(t *testing.T) {
 	require.ErrorIs(t, err, errInjected)
 	require.ErrorIs(t, err, errHintRead)
 	assert.True(t, s.Writable())
-	assert.Contains(t, listDir(t, fsys, dir), HintTmpName(3))
+	assert.Contains(t, listDir(t, fsys, dir), HintTmpName(testIv(), 3))
 }
 
 // TestStore_HintRefusedWhenDamaged: a damaged Store writes no hint.
@@ -142,7 +143,7 @@ func TestStore_HintRefusedWhenDamaged(t *testing.T) {
 	fsys.FailNth(simfs.OpSync, 1, errInjected)
 	require.Error(t, s.SyncActive())
 	require.ErrorIs(t, out.WriteHint(w), ErrStoreDamaged)
-	assert.NotContains(t, listDir(t, fsys, dir), HintTmpName(3))
+	assert.NotContains(t, listDir(t, fsys, dir), HintTmpName(testIv(), 3))
 }
 
 // TestStore_HintDroppedWithItsDataFile (DD 2.5.6): dropping a compaction
@@ -155,14 +156,14 @@ func TestStore_HintDroppedWithItsDataFile(t *testing.T) {
 	mark := len(fsys.Log())
 	require.NoError(t, s.Drop([]uint32{3}))
 	ops := opsSince(fsys, mark)
-	assert.Contains(t, ops, "remove "+HintName(3))
+	assert.Contains(t, ops, "remove "+HintName(testIv(), 3))
 	assert.Equal(t, "syncdir "+filepath.Base(dir), ops[len(ops)-1])
 	names := listDir(t, fsys, dir)
-	assert.NotContains(t, names, HintName(3))
-	assert.NotContains(t, names, CompactName(3))
+	assert.NotContains(t, names, HintName(testIv(), 3))
+	assert.NotContains(t, names, CompactName(testIv(), 3))
 
 	// compact_ file with no hint: the missing hint is not an error.
-	out2, err := s.CreateCompactOutput(3)
+	out2, err := s.CreateCompactOutput(testOutput())
 	require.NoError(t, err)
 	_, err = out2.Append(testFrame(t, "b", 1))
 	require.NoError(t, err)
@@ -181,6 +182,6 @@ func TestFault_HintRemoveInDrop(t *testing.T) {
 	require.ErrorIs(t, s.Drop([]uint32{3}), errInjected)
 	assert.True(t, s.Writable())
 	names := listDir(t, fsys, dir)
-	assert.Contains(t, names, HintName(3), "recovery removes the orphan hint")
-	assert.NotContains(t, names, CompactName(3))
+	assert.Contains(t, names, HintName(testIv(), 3), "recovery removes the orphan hint")
+	assert.NotContains(t, names, CompactName(testIv(), 3))
 }

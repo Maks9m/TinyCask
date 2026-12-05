@@ -37,7 +37,7 @@ func openFixtures() []openFixture {
 			h, last, _ := buildMultiSegment(tb, fsys, testDir)
 			// Longer than a header, so the classifier reads past the stop.
 			appendBytes(tb, fsys, testDir, last, []byte(strings.Repeat("t", 3*storage.HeaderSize)))
-			writeDataFile(tb, fsys, testDir, tmp(99).String(), false, putRec("x", "unfinished"))
+			writeDataFile(tb, fsys, testDir, tmp(1, 2, 99).String(), false, putRec("x", "unfinished"))
 			return h
 		}},
 	}

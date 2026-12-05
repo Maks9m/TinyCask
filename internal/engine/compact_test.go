@@ -52,13 +52,13 @@ func buildCompactable(tb testing.TB, fsys vfs.FS, opts Options) *history {
 // hint is compact_<m>.hint (DD 2.5.4): older hints went with their files.
 func requireCompactedLayout(tb testing.TB, fsys vfs.FS, m uint32, newer ...uint32) {
 	tb.Helper()
-	want := []string{storage.CompactName(m)}
+	want := []string{mergedName(m)}
 	for _, id := range newer {
 		want = append(want, storage.SegmentName(id))
 	}
 	require.Equal(tb, want, dataFiles(tb, fsys, testDir))
-	require.Equal(tb, []string{storage.HintName(m)}, hintFiles(tb, fsys, testDir))
-	require.NotContains(tb, mustList(tb, fsys, testDir), storage.HintTmpName(m))
+	require.Equal(tb, []string{mergedHintName(m)}, hintFiles(tb, fsys, testDir))
+	require.NotContains(tb, mustList(tb, fsys, testDir), mergedHintTmpName(m))
 }
 
 // TestCompact_MergesEverySealedFile (DD 2.5.1-2.5.6): after a merge the
@@ -140,7 +140,7 @@ func TestCompact_OnOSFS(t *testing.T) {
 	require.NoError(t, e.Close())
 
 	names := mustList(t, fsys, dir)
-	assert.Contains(t, names, storage.CompactName(active+1))
+	assert.Contains(t, names, mergedName(active+1))
 	assert.NotContains(t, names, storage.SegmentName(1))
 	e, err := Open(fsys, dir, testOptions(limits{}))
 	require.NoError(t, err)
@@ -166,7 +166,7 @@ func TestCompact_StepOrder(t *testing.T) {
 	require.NoError(t, e.Compact(context.Background()))
 	ops := fsys.Log()[mark:]
 
-	tmpName, dataName, dir := storage.CompactTmpName(m), storage.CompactName(m), filepath.Base(testDir)
+	tmpName, dataName, dir := mergedTmpName(m), mergedName(m), filepath.Base(testDir)
 	at := func(entry string) int {
 		i := slices.Index(ops, entry)
 		require.GreaterOrEqual(t, i, 0, "missing %q in %v", entry, ops)
@@ -235,7 +235,7 @@ func TestFault_Compact(t *testing.T) {
 			requireTranslatedIO(t, err, simfs.ErrInjected)
 			requireOnlyEngineError(t, err, c.want)
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)
-			assert.NotContains(t, mustList(t, fsys, testDir), storage.CompactTmpName(activeID(t, e)-1),
+			assert.NotContains(t, mustList(t, fsys, testDir), mergedTmpName(activeID(t, e)-1),
 				"no .tmp is left behind")
 			h.check(t, e)
 			if !c.readOnly {
@@ -279,7 +279,7 @@ func TestFault_CompactReadsAndShortWrites(t *testing.T) {
 			err = e.Compact(context.Background())
 			require.Error(t, err)
 			assert.False(t, fsys.Disarm(c.op), "the fault fired")
-			assert.NotContains(t, mustList(t, fsys, testDir), storage.CompactTmpName(activeID(t, e)-1),
+			assert.NotContains(t, mustList(t, fsys, testDir), mergedTmpName(activeID(t, e)-1),
 				"no .tmp is left behind")
 			h.check(t, e)
 			if c.retry {

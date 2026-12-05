@@ -66,7 +66,15 @@ func (f *fixture) job() Job {
 	active, _, ok := f.store.Active()
 	require.True(f.t, ok)
 	require.NoError(f.t, f.store.Roll(active+2))
-	return Job{Store: f.store, Index: f.kd, Output: active + 1, Inputs: f.store.SealedIDs()}
+	inputs := f.store.SealedFiles()
+	require.NotEmpty(f.t, inputs)
+	return Job{
+		Store:    f.store,
+		Index:    f.kd,
+		Output:   active + 1,
+		Interval: inputs[0].Interval().Union(inputs[len(inputs)-1].Interval()),
+		Inputs:   f.store.SealedIDs(),
+	}
 }
 
 // value reads key's current value through KeyDir and the Store.

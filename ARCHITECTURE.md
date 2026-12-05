@@ -1,6 +1,6 @@
 # TinyCask Architecture
 
-Technical blueprint for the product requirements in [docs/design-doc.md](docs/design-doc.md) (v1.2).
+Technical blueprint for the product requirements in [docs/design-doc.md](docs/design-doc.md) (v1.3).
 
 The design doc (**DD**) owns every behaviour rule, numbered `DD <section>.<item>` (e.g. `DD 2.4.4`). This file owns only the **how**: packages, types, steps, locks and file layouts. It cites the DD clause instead of restating a rule. If the two ever disagree, the DD wins and this file gets fixed. Code comments, tests and lint messages cite a DD clause or a section of this file (`ARCHITECTURE §6`), never an unnamed "invariant N".
 
@@ -11,7 +11,7 @@ The design doc (**DD**) owns every behaviour rule, numbered `DD <section>.<item>
 
 ## 1. System overview
 
-TinyCask is a single-node Bitcask-style key-value store: every write is appended to a log file, and an in-memory hash map (KeyDir) points each live key at its newest record on disk. A read is one map lookup plus one `pread`. Writes pass through a commit queue whose leader appends a batch of records and, under `sync=always`, fsyncs them once. Compaction merges all sealed files into one output and writes a hint file next to it, so the next startup can rebuild KeyDir without reading that output.
+TinyCask is a single-node Bitcask-style key-value store: every write is appended to a log file, and an in-memory hash map (KeyDir) points each live key at its newest record on disk. A read is one map lookup plus one `pread`. Writes pass through a commit queue whose leader appends a batch of records and, under `sync=always`, fsyncs them once. Compaction rewrites a window of adjacent sealed files into one output that takes the window's place in replay order: a full merge takes every sealed file, a step a bounded window chosen by the garbage it frees. It writes a hint file next to the output, so the next startup can rebuild KeyDir without reading that output.
 
 ```text
  redis-cli / redis-benchmark / nc
@@ -93,23 +93,24 @@ Layout and validity rules: **DD 2.2.1**. Implementation notes:
 
 ### 3.2 Hint file
 
-Layout and trust rules: **DD 2.2.2** and **DD 2.4.6**. Implementation: `storage/hint.go` holds the codec.
+Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.6**. Implementation: `storage/hint.go` holds the layout and the writer, `storage/hint_read.go` the reader.
 
-- `HintWriter` appends one entry per copied record and writes the trailer in `Finish`. The compactor owns the file and its fsync, rename and `SyncDir` (§5.5).
-- `ReadHint(f vfs.File, dataID uint32, dataSize int64, fn func(HintEntry) error) error` streams entries in bounded chunks and applies every trust check, including that the entries tile the data file exactly. Any failure returns an error wrapping `storage.ErrBadHint`; the caller falls back to a full scan.
+- Header 32 B (magic, `DataFileID`, `IntervalLo`, `IntervalHi`, `DataFileSize`, CRC); entry 29 B + key, carrying the record's `Type` (1 = PUT, 2 = tombstone with `ValSize = 0`); trailer 16 B. A golden test pins the bytes (`testdata/hint_v2.hex`, computed outside the Go code). Hint v1 is retired: its magic fails the header check, under its own rule name so the log says why.
+- `HintWriter` appends one entry per copied record (a PUT or a kept tombstone) and writes the header and trailer in `Finish(data FileName, dataSize int64)`. The compactor owns the file and its fsync, rename and `SyncDir` (§5.5).
+- `ReadHint(f vfs.File, data FileName, dataSize int64, fn func(HintEntry) error) error` streams entries in bounded chunks and applies every trust check, including that the header's ID and interval equal `data`'s and that the entries tile the data file exactly. Any failure returns an error wrapping `storage.ErrBadHint`; the caller falls back to a full scan.
 
 ### 3.3 Data directory
 
 | File | Meaning |
 | --- | --- |
-| `seg_<id>.data` | Segment. The highest ID is the active segment. |
-| `compact_<id>.data` | Compaction output. Supersedes every data file with a lower ID (DD 2.4.2). |
-| `compact_<id>.tmp` | Unfinished compaction. Deleted at startup. |
-| `compact_<id>.hint` | Hint file of `compact_<id>.data`. |
-| `compact_<id>.hint.tmp` | Unfinished hint. Deleted at startup. |
+| `seg_<id>.data` | Segment, interval `[id, id]`. The segment with the highest ID is the active one. |
+| `compact_<lo>_<hi>_<id>.data` | Compaction output of the window that occupied `[lo, hi]`. It takes the window's place in replay order and supersedes every data file with a lower ID whose interval lies inside `[lo, hi]` (DD 2.4.2). |
+| `compact_<lo>_<hi>_<id>.tmp` | Unfinished compaction. Deleted at startup. |
+| `compact_<lo>_<hi>_<id>.hint` | Hint file of the output with the same base name. |
+| `compact_<lo>_<hi>_<id>.hint.tmp` | Unfinished hint. Deleted at startup. |
 | `LOCK` | Exclusive advisory lock held for the engine's lifetime. |
 
-`<id>` is a `uint32` rendered as 10 zero-padded decimal digits. IDs only grow; gaps are normal. Name handling: DD 2.1 (Storage items 4–5). `storage.ParseFileName` has three outcomes: a TinyCask file, not a TinyCask file (ignored), malformed (`ErrBadFileName`).
+`<id>`, `<lo>` and `<hi>` are `uint32`s rendered as 10 zero-padded decimal digits, and a compaction name must satisfy `lo ≤ hi < id`. Segments and outputs take IDs from one counter that only grows; gaps are normal. Name handling: DD 2.1 (Storage items 4, 5, 8). `storage.ParseFileName` has three outcomes: a TinyCask file, not a TinyCask file (ignored), malformed (`ErrBadFileName`: a bad number, `lo ≤ hi < id` broken, or the retired `compact_<id>.*` form). `storage.FileName` carries `Kind`, `ID`, `Lo` and `Hi`; `FileName.Interval()` is the one helper that gives a file's interval (`[ID, ID]` for a segment), and no other code derives it.
 
 ### 3.4 Glossary
 
@@ -125,9 +126,16 @@ One word per concept, in code, comments, tests and both documents.
 | request | запит | one client message on the wire | disk records |
 | entry | запис KeyDir | a KeyDir value (`index.Entry`) or a hint-file entry | — |
 | read-only | read-only | the engine mode in which writes are refused | file handles (say "read-write handle" or "handle opened for reading") |
-| hint file | hint-файл | `compact_<id>.hint` | — |
+| hint file | hint-файл | `compact_<lo>_<hi>_<id>.hint` | — |
 | commit batch | пакет | the requests one commit-queue leader processes together | — |
 | torn tail | обірваний хвіст | an early stop classified as torn by DD 2.4.4 | any other damage |
+| interval | інтервал | the positions `[Lo, Hi]` a data file occupies in replay order (DD 2.1, Storage item 8); `[ID, ID]` for a segment | the file ID |
+| replay order | порядок відтворення | data files by ascending interval, the active segment last; records by (interval, offset) | ID order |
+| window | вікно | a non-empty run of sealed files, adjacent in replay order, that one compaction rewrites (DD 2.5) | — |
+| full merge / step | повне злиття / крок злиття | a compaction of every sealed file after a roll (`Compact`) / of a bounded window chosen by DD 2.5.8 (`CompactStep`) | — |
+| stale PUT | застарілий кадр PUT | a PUT record KeyDir no longer points at; a file holds `Size − Live − Tomb` bytes of them | tombstones |
+| clean predecessors | чисті попередники | no file before the window in replay order holds a stale PUT (DD 2.5) | — |
+| file counters | лічильники файлів | a data file's `Size`, `Live` and `Tomb` (DD 2.5) | the engine-wide `liveBytes`/`diskBytes` |
 
 ## 4. In-memory data model
 
@@ -142,9 +150,10 @@ type Entry struct {           // DD 2.1 (named CommandIndex before v1.2)
 ```
 
 - `RecordOffset = ValueOffset - 21 - len(key)`, `RecordSize = 21 + len(key) + ValueSize`. Helpers for both live next to the codec in `storage`; nobody re-derives them by hand.
-- KeyDir operations: `Get`, `Put` (returns the previous entry), `Delete` (returns the previous entry), `Len`, `UpdateIf(key, cond, new)`, and `UpdateIfBatch(items, cond)`, which applies up to 1024 conditional swaps under one `Lock()` for the compactor (DD 2.5.5). KeyDir owns its `RWMutex` and never does I/O.
+- KeyDir operations: `Get`, `Put` (returns the previous entry), `Delete` (returns the previous entry), `Len`, `UpdateIf(key, cond, new)`, and `UpdateIfBatch(items, onSwap)`, which applies up to 1024 swaps under one `Lock()` for the compactor (DD 2.5.5). Each item names the entry it expects (`From`) and its replacement (`To`); it applies only if the key's current entry has exactly `From`'s `(FileID, ValueOffset)`. `onSwap` (may be nil) is told each swap that applied, under the lock, and must only do arithmetic. KeyDir owns its `RWMutex` and never does I/O.
 - Engine counters (atomics): `liveBytes` = total size of the records KeyDir points at; `diskBytes` = total size of all data files (hint files excluded). Garbage ratio = `1 - liveBytes/diskBytes`.
-- One helper, `applyLocked(key, newEntry|tombstone)`, updates KeyDir and `liveBytes` together. Every writer of KeyDir goes through it: the commit leader, replay, hint loading and the compaction swap.
+- File counters (DD 2.5), `engine/counters.go`: one `fileCounters{Size, Live, Tomb int64}` per data file ID. `Size` grows with every append and is set when a file is recovered or an output is committed; `Live` is the size of the PUT records KeyDir points at in that file; `Tomb` is the size of its tombstone records. The sum of `Live` over all files equals `liveBytes`.
+- One helper, `applyLocked(key, newEntry|tombstone)`, updates KeyDir, `liveBytes` and the file counters together: it moves the record's size into `Live` of its file and out of `Live` of the entry it replaces, and adds a tombstone's size to `Tomb` of its file. The commit leader, replay and hint loading go through it. The compaction swap does not (it runs without the writer lock); its transfer is applied when the compaction ends (§5.5 step 7).
 
 ## 5. Core flows
 
@@ -185,42 +194,60 @@ Delete is a commit-path request (§5.1) with a tombstone frame. Its precondition
 `engine/recovery.go`. Nothing on disk changes before step 5.
 
 1. `MkdirAll(dir)`; if it created the directory, `SyncDir(parent)`. Take `LOCK` (held → `ErrLocked`).
-2. `List` → `planRecovery`: parse names (malformed → `ErrCorrupt` wrapping `storage.ErrBadFileName`), mark for removal every `*.tmp`, every data file and hint superseded by the highest `compact_<M>.data`, and every hint without its data file. The rest is the replay list, in ascending ID order.
+2. `List` → `planRecovery` (DD 2.4.2):
+   - parse names (malformed → `ErrCorrupt` wrapping `storage.ErrBadFileName`);
+   - a data file is **superseded** if a `compact_` file with a higher ID has an interval that contains its interval (for equal intervals the higher ID wins). Containment is transitive, so it does not matter whether the superseding output itself survives;
+   - mark for removal every `*.tmp`, every superseded data file, and every hint whose data file does not survive (superseded or missing);
+   - sort the surviving data files by interval. If two of them overlap, fail with `ErrCorrupt`: merges never produce a partial overlap. Nothing on disk has changed yet;
+   - the result is the replay list, each output paired with its hint, if it has one.
 3. For each file in the replay list:
-   - `compact_<M>.data` with a `compact_<M>.hint`: `storage.ReadHint`; on success feed every entry to `applyLocked` and skip the scan. On `ErrBadHint`, log a warning, mark the hint for removal and scan instead. (The `ignoreHints` test option forces the scan.)
+   - an output with a hint: `storage.ReadHint`; on success feed every entry (PUT or tombstone) to `applyLocked` and skip the scan. On `ErrBadHint`, log a warning, mark the hint for removal and scan instead. (The `ignoreHints` test option forces the scan.) Every surviving output uses its own hint.
    - Otherwise scan from offset 0 with `storage.Scanner` (no limits, §3.1): PUT → `applyLocked(entry)`, tombstone → `applyLocked(tombstone)`.
-   - On an early stop: `storage.ClassifyStop(f, stopOffset, size)` returns `TornTail` or `Damaged`. It is a pure function over the file's bytes: it searches every offset after the stop for a whole valid record, reading in bounded chunks. `TornTail` is accepted only for the last file in the list and only if it is a `seg_` file (DD 2.4.4); it is recorded as a pending cut. Anything else fails `Open` with `ErrCorrupt` naming the file and offset.
-4. Compute `liveBytes` as part of `applyLocked`.
+   - On an early stop: `storage.ClassifyStop(f, stopOffset, size)` returns `TornTail` or `Damaged`. It is a pure function over the file's bytes: it searches every offset after the stop for a whole valid record, reading in bounded chunks. `TornTail` is accepted only for the last file in replay order and only if it is a `seg_` file (DD 2.4.4); it is recorded as a pending cut. Anything else fails `Open` with `ErrCorrupt` naming the file and offset.
+4. `applyLocked` rebuilds `liveBytes` and the file counters (§4) as it goes; a file's `Size` is its size after the pending cut, if any.
 5. Apply (DD 2.4.5): remove the marked files; truncate the pending cut and `Sync` it; `Store.Register(name)` for every replayed file (open, `Sync`, mark sealed: §6); `SyncDir`.
-6. `Store.CreateActive(nextID)` (one above every ID seen, or 1), `SyncDir`, set `diskBytes`.
+6. `Store.CreateActive(nextID)`, where `nextID` is one above every number in any file name (an `ID`, `Lo` or `Hi`, `*.tmp` included, so a reserved ID is never reused), or 1; `SyncDir`; set `diskBytes`. The engine's ID counter continues from `nextID + 1`.
 7. Start the background goroutines (fsync ticker, compaction trigger).
 
 Startup always creates a fresh active segment and never appends to a file from a previous run. Every error leaving `Open` is translated (§8).
 
 ### 5.5 Compaction — DD 2.5
 
-Engine side (`engine/compact.go`, single-flight: a second request returns `ErrCompactionRunning`):
+Two modes share every step (DD 2.5): a **full merge** (`Compact`, the `COMPACT` command) and a **step** (`CompactStep`, the automatic trigger). Single-flight across both: a second request of either kind returns `ErrCompactionRunning`.
 
-1. Under the writer lock: roll the active segment `A` (§5.6), reserve `M = A+1`, create the new active segment `A+2`. Inputs = `Store.SealedIDs()`, all `< M`.
+Engine side (`engine/compact.go`, `engine/window.go`):
+
+1. Under the writer lock:
+   - full merge: roll the active segment (§5.6); the window is every sealed file, `Store.SealedFiles()` in replay order;
+   - step: no roll. `selectWindow` (DD 2.5.8, below) picks the window from the sealed files' counters; if no window is admissible, `CompactStep` returns `false` and changes nothing;
+   - compute the clean-predecessors flag from the counters of the files before the window (a full merge always has it);
+   - reserve `M` from the engine's ID counter, the one rolls use. The output is `compact_<Lo>_<Hi>_<M>`, where `[Lo, Hi]` is the union of the window's intervals.
 
 Compactor side (`compactor.Run`), no writer lock held:
 
-2. Create `compact_<M>.tmp`. Scan inputs in ascending ID order (no limits). A PUT record is live iff `KeyDir.Get(key)` equals exactly this record's `(FileID, ValueOffset)`. Copy live records with one `Write` each, add an entry to the `HintWriter`, and remember `(key, new Entry)` in the pending list. Tombstones and dead records are skipped. Test hook `afterCopy`.
-3. `Sync` the output, `Rename` to `compact_<M>.data`, `SyncDir`. From this instant the output is authoritative on disk.
-4. Write `compact_<M>.hint.tmp` from the `HintWriter`, `Sync`, `Rename` to `compact_<M>.hint`, `SyncDir`. A non-sync failure here removes the `.hint.tmp` and continues without a hint (DD 2.5.4).
-5. `Store.Register` the output as sealed file `M`.
-6. Swap the index with `KeyDir.UpdateIfBatch` in batches of ≤ 1024 keys, condition `entry.FileID < M` (DD 2.5.5). Test hook `afterSwap`.
-7. `Store.Drop(inputs)` (after this, readers holding an old entry get `ErrFileNotFound` and retry), delete the input files and their hints, `SyncDir`. Recompute `diskBytes`.
+2. Create `compact_<Lo>_<Hi>_<M>.tmp`. Scan the window in replay order (no limits) and copy with one `Write` per record:
+   - a PUT iff `KeyDir.Get(key)` equals exactly this record's `(FileID, ValueOffset)`: add a hint entry and a pending swap `(key, From = old entry, To = copy)`;
+   - a tombstone iff its key is absent from KeyDir **and** the window has no clean predecessors (DD 2.5.2): add a hint entry, no swap;
+   - drop everything else. Test hook `afterCopy`. An empty output is still committed: its name records that it supersedes the window.
+3. `Sync` the output, `Rename` to `.data`, `SyncDir`. From this instant the output supersedes the window on disk.
+4. Write the `.hint.tmp` from the `HintWriter`, `Sync`, `Rename` to `.hint`, `SyncDir`. A non-sync failure here removes the `.hint.tmp` and continues without a hint (DD 2.5.4).
+5. `Store.Register` the output as a sealed file. Its ID may be above the active segment's; the Store orders it by interval (§6).
+6. Swap the index with `KeyDir.UpdateIfBatch` in batches of ≤ 1024 keys, on an exact `(FileID, ValueOffset)` match with `From` (DD 2.5.5). The old condition `FileID < M` would be wrong: a step does not roll, so the active segment's ID may be below `M`. The compactor sums the record sizes of the swaps that applied. Test hook `afterSwap`.
+7. `Store.Drop(window)` (after this, readers holding an old entry get `ErrFileNotFound` and retry), delete the window's files and their hints in any order, `SyncDir`. Back in the engine, under the writer lock: the output's counters get `Size` = its size, `Live` += the swapped bytes, `Tomb` = the copied tombstone bytes; the window's counters are deleted; `diskBytes` is recomputed.
 
 Failure handling (DD 2.5.7): a failed `Sync`/`SyncDir` anywhere makes the store refuse writes, which makes the engine read-only (§6). Any other error or a context cancellation before step 3 deletes the `.tmp` and leaves everything as it was.
 
 Why it is safe (rules in DD 2.5, "safety invariants"):
-- The output's ID is higher than every input and lower than every segment written during or after the merge, so replay order equals write order.
-- Compaction always merges **all** sealed files, so dropping tombstones cannot resurrect a key from a file that was left out.
+- The output takes its window's place in replay order and keeps the records in their original order, so the records that survive are a subsequence of the log in the same order.
+- A tombstone is dropped only when no older PUT of its key can survive outside the window: the key has a newer live PUT, or the window has clean predecessors (every older PUT of the key is in the window and is dropped with it).
+- Writes during a merge go to the active segment, which comes after every window in replay order, and the exact-match swap never touches a key changed after its copy.
+- The interval is in the output's name, so the data and the supersession become durable with one rename; recovery removes whatever is left of the window.
 - The output is fsynced before the rename, because after the rename the inputs may be deleted.
-- A hint is trusted only if it tiles the data file exactly, so a stale or partial hint is never used.
+- A hint is trusted only if its ID and interval match the name and it tiles the data file exactly, so a stale or partial hint is never used.
 
-Trigger: a ticker (default 10 s) starts a compaction when garbage ratio ≥ 0.5 and `diskBytes` ≥ 16 MiB; the `COMPACT` command starts one unconditionally and waits for it.
+Window selection (`engine/window.go`): `selectWindow` is a pure function over the sealed files' `(Size, Live, Tomb)` in replay order, the budget `CompactMaxBytes` and the ratio `CompactRatio`. It tries every contiguous window (quadratic in the number of sealed files, which is small), computes `R(W)` with or without tombstones depending on clean predecessors (a prefix check), keeps the admissible windows of DD 2.5.8, and returns the one with the largest `R(W)`, then the smallest total size, then the oldest.
+
+Trigger: a ticker (default 10 s) checks garbage ratio ≥ `CompactRatio` and `diskBytes` ≥ `CompactMinBytes`; while both hold, it runs `CompactStep` again, until no window qualifies, the context ends or a step fails. The `COMPACT` command runs a full merge unconditionally and waits for it.
 
 ### 5.6 Roll
 
@@ -244,7 +271,7 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 | Lock | Owner | Protects | Held during I/O? |
 | --- | --- | --- | --- |
 | `queueMu` `sync.Mutex` | `engine` | the commit queue slice and leader hand-off | never |
-| writer `sync.Mutex` | `engine` | a commit batch (appends + sync + matching KeyDir updates), roll, compaction start | yes (append, batch sync) |
+| writer `sync.Mutex` | `engine` | a commit batch (appends + sync + matching KeyDir updates), roll, the ID counter, the file counters, compaction start (window selection) and end (counter transfer) | yes (append, batch sync) |
 | `KeyDir.mu` `sync.RWMutex` | `index` | the map | **never** |
 | `Store.mu` `sync.RWMutex` | `storage` | the file set (ID → open file) | read lock: yes, for the `pread`; write lock: only for map changes |
 | `Store.writeMu` `sync.Mutex` | `storage` | the single-writer contract of the active-file calls `Append`/`CreateActive`/`Roll`. `Register` and `Drop` are not under it: the compactor calls them without the writer lock (§5.5), and they never touch the active file, only sealed files and the file map (under `Store.mu`) | yes |
@@ -253,6 +280,9 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 - `Store.writeMu` is taken with `TryLock`: if a second caller overlaps, the call returns `storage.ErrConcurrentWrite` instead of silently handing out duplicate offsets. The engine's writer lock means this never happens in correct code; tests prove the guard fires.
 - **Read-only has one owner:** the store's `damaged` flag. The engine has no flag of its own: `writableLocked()` and `Stats().ReadOnly` both read `Store.Writable()`, so `INFO` can never report a writable engine whose store refuses writes. Every path that can damage the store (failed truncate, failed sync of a file or directory, IDs exhausted) sets the flag inside `storage`.
 - **Sealed ⇒ synced:** `Store` has one sealing operation, "`Sync`, then mark sealed", used by `Roll` and `Register`. No other code sets the flag.
+- **Store order:** the Store keys files by ID but lists sealed files in replay order, by interval (`Store.SealedFiles`). A new active segment must have the highest ID in the set; a sealed file (a recovered file or a compaction output) may have any free ID, including one above the active segment's (DD 2.1, Storage item 8).
+- **ID counter:** the engine holds the next free ID under the writer lock. Rolls and compaction reservations both take from it, so no ID is handed out twice.
+- **File counters** (§4) are a map guarded by the writer lock: they change in the commit leader and at the end of a compaction (both under the lock) and during replay (before the engine is shared). DD 2.6 calls them atomic counters; the writer lock gives the same guarantee and keeps the three numbers of a file consistent with each other. Between the swap (step 6) and the end of the compaction (step 7) a commit may already subtract from the output's `Live`; the sum is right once step 7 adds the swapped bytes. Window selection reads the counters under the writer lock, and no swap is pending then, because only one compaction runs at a time.
 - The interval fsync grabs the active file under the writer lock, releases it, then calls `Sync` outside the lock so writers are not stalled.
 - Files are closed only after they are removed from the Store under its write lock, which guarantees no read is in flight on them.
 - **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCopy`, `afterSwap`), so the engine's public API exposes none. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
@@ -342,8 +372,9 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error)
 func (e *Engine) Put(key, value []byte) error
 func (e *Engine) Get(key []byte) ([]byte, error)
 func (e *Engine) Delete(key []byte) error
-func (e *Engine) Compact(ctx context.Context) error
-func (e *Engine) Stats() Stats   // Keys, Segments, DataFiles, LiveBytes, DiskBytes, GarbageRatio, ReadOnly, Compactions
+func (e *Engine) Compact(ctx context.Context) error                // full merge
+func (e *Engine) CompactStep(ctx context.Context) (bool, error)    // one step; false if no window is admissible
+func (e *Engine) Stats() Stats   // Keys, Segments, DataFiles, LiveBytes, DiskBytes, GarbageRatio, ReadOnly, Compactions (both kinds)
 func (e *Engine) Close() error
 ```
 
@@ -407,8 +438,9 @@ One conformance suite (`vfstest`) runs against both implementations.
 | `-sync-interval` | `1s` | fsync period; valid only with `-sync interval` (DD 2.8.3) |
 | `-max-segment-size` | `64MiB` | roll threshold |
 | `-max-key-size` / `-max-value-size` | `1KiB` / `1MiB` | write policy for `PUT` (DD 2.8.2) |
-| `-compact-ratio` | `0.5` | garbage ratio that triggers a merge |
-| `-compact-min-bytes` | `16MiB` | no automatic merge below this size |
+| `-compact-ratio` | `0.5` | garbage ratio that triggers steps, and the share of its size a step's window must free (DD 2.5.8) |
+| `-compact-min-bytes` | `16MiB` | no automatic step below this size |
+| `-compact-max-bytes` | `256MiB` | budget of a step's window; a window of one file may exceed it (DD 2.5.8) |
 | `-compact-interval` | `10s` | how often the trigger is evaluated (`0` disables) |
 | `-max-conns` | `1024` | connection limit |
 
@@ -425,7 +457,7 @@ The test plan and the properties are in DD 3; the rule-to-test table is DD 3.6.
 | Integration | `internal/engine` | engine + storage + compactor on `SimFS` and on `OSFS` |
 | Fault injection | `internal/engine`, `internal/storage` | DD 3.3 scenarios 1–6 through the single `SimFS` injector; every fault point is reached |
 | Hook tests | `internal/engine`, `internal/compactor` | one deterministic interleaving per hook (§6) |
-| Property-based | `internal/engine`, `internal/storage`, `internal/index` | DD 3.4 properties 1–8 with `pgregory.net/rapid`; failing cases saved under `testdata/rapid/` and replayed |
+| Property-based | `internal/engine`, `internal/storage`, `internal/index` | DD 3.4 properties 1–10 with `pgregory.net/rapid`; failing cases saved under `testdata/rapid/` and replayed |
 | Fuzz | `storage` (`FuzzDecodeRecord`, `FuzzScanLog`, `FuzzDecodeHint`), `server` (`FuzzParseRequest`) | never panic, never over-allocate; corpus in `testdata/fuzz/` |
 | Mutation | core packages | Gremlins v0.6.0 via `make mutate` (`MUTATE_WORKERS` defaults to 1 locally; CI passes 4); survivors classified in `MUTATION.md` |
 | Benchmarks | `internal/engine`, `scripts/bench.sh` | report-only, in `BENCHMARKS.md`, including group commit on/off and startup with/without hints |
@@ -456,12 +488,12 @@ The checker decodes with its own limit-free reader, independent of the productio
 
 ## 14. MVP boundaries
 
-**In scope:** everything in sections 3–13, including hint files and group commit.
+**In scope:** everything in sections 3–13, including hint files, group commit and incremental compaction (DD v1.3).
 
 **Out of scope (do not build):**
 - TTL; key listing or scans;
 - multi-key commands, atomic batches (`MSET`) and transactions;
-- incremental compaction; hint files for regular segments;
+- hint files for regular segments;
 - replication; on-disk checksums beyond the record and hint CRCs; compression;
 - authentication or TLS; metrics endpoints;
 - Windows support;
@@ -471,7 +503,8 @@ The checker decodes with its own limit-free reader, independent of the productio
 - Startup time is proportional to the data not covered by a trusted hint (every segment, plus any compaction output whose hint is missing or rejected).
 - With a trusted hint, damage inside a compaction output is found by `Get` (`ErrCorrupt`), not by `Open` (DD 2.4.6).
 - `sync=always` throughput is bounded by the device's fsync latency, divided across each commit batch.
-- Compaction temporarily needs free disk space equal to the live data, and transient RAM for the pending list (roughly 32 bytes plus key per live key).
+- A full merge temporarily needs free disk space equal to the live data, and transient RAM for the pending list (roughly 48 bytes plus key per live key); a step needs at most `CompactMaxBytes` (or one file's size) of each.
+- A step whose window has no clean predecessors keeps the tombstones of current deletions (DD 2.5.2). They take disk space until a window with clean predecessors, or a full merge, covers them.
 - Corruption that is not a torn tail stops the database from opening; there is no salvage mode.
 - When `uint32` file IDs run out, the engine becomes read-only.
 
@@ -480,8 +513,10 @@ The checker decodes with its own limit-free reader, independent of the productio
 | Decision | Rejected alternative | Reason |
 | --- | --- | --- |
 | Writer lock covers append **and** KeyDir update | separate locks | separate locks let the index and the log disagree on write order |
-| Compaction output gets a reserved ID between inputs and new writes | reuse the highest input ID | reuse makes a `FileID` ambiguous while both files are open |
-| Output supersedes all lower IDs | manifest file | one filename rule gives crash-safe cleanup with no extra file |
+| Compaction output gets a fresh ID from the shared counter | reuse the highest input ID | reuse makes a `FileID` ambiguous while both files are open |
+| The interval goes in the output's file name | a manifest file; the interval only in the hint | one rename makes the data and the supersession durable together; a manifest needs crash rules of its own; a hint is optional and not trusted without checks (DD 2.4.6) |
+| In-place placement: an output takes its window's position in replay order | top placement: the output goes after every existing file | top placement would replay the window's records after newer files outside it, and an overwritten value would come back |
+| Exact-match swap on `(FileID, ValueOffset)` | the condition `FileID < M` | a step does not roll, so the active segment's ID may be below `M`, and a Put made during the step would lose to the copy |
 | Explicit `Type` byte | `ValSize = 0` as tombstone | empty values must be storable |
 | Fail-stop on corruption that is not a torn tail | skip the bad record | lengths in a corrupt header cannot be trusted, so resync is guesswork |
 | Torn tail = no whole valid record after the stop ("search" rule) | torn only if the file ends inside the record | tolerates zero-filled or garbage tails after a power loss; a false alarm refuses to start instead of losing data |

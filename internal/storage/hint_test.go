@@ -14,24 +14,26 @@ import (
 // Hint codec tests (DD 2.2.2, DD 2.4.6, ARCHITECTURE §3.2). Names contain
 // "Hint" so the G6 verification command's filter selects them.
 
-// goldenHintEntries are the entries pinned by testdata/hint_v1.hex: two
-// records tiling a 53-byte compact_0000000007.data.
+// goldenHintEntries are the entries pinned by testdata/hint_v2.hex: two
+// PUT records and a tombstone tiling the 78-byte
+// compact_0000000003_0000000005_0000000009.data.
 func goldenHintEntries() []HintEntry {
 	return []HintEntry{
-		{Key: []byte("k1"), Timestamp: 1, ValueSize: 5, ValueOffset: 23},
-		{Key: []byte("key2"), Timestamp: 2, ValueSize: 0, ValueOffset: 53},
+		{Key: []byte("k1"), Timestamp: 1, Type: TypePut, ValueSize: 5, ValueOffset: 23},
+		{Key: []byte("gone"), Timestamp: 2, Type: TypeDelete, ValueSize: 0, ValueOffset: 53},
+		{Key: []byte("key2"), Timestamp: 3, Type: TypePut, ValueSize: 0, ValueOffset: 78},
 	}
 }
 
-const (
-	goldenHintDataID   uint32 = 7
-	goldenHintDataSize int64  = 53
-)
+const goldenHintDataSize int64 = 78
+
+// goldenHintData is the data file the golden hint describes.
+func goldenHintData() FileName { return CompactFile(Interval{Lo: 3, Hi: 5}, 9) }
 
 // collectHint reads data as a hint and returns copies of its entries.
-func collectHint(data []byte, dataID uint32, dataSize int64, chunk int) ([]HintEntry, error) {
+func collectHint(data []byte, dataFile FileName, dataSize int64, chunk int) ([]HintEntry, error) {
 	var got []HintEntry
-	err := readHint(bytes.NewReader(data), int64(len(data)), dataID, dataSize, chunk, func(e HintEntry) error {
+	err := readHint(bytes.NewReader(data), int64(len(data)), dataFile, dataSize, chunk, func(e HintEntry) error {
 		e.Key = bytes.Clone(e.Key)
 		got = append(got, e)
 		return nil
@@ -49,25 +51,27 @@ func requireHintRule(tb testing.TB, err error, rule hintRule) {
 	assert.Contains(tb, err.Error(), string(rule), "the reason reaches the log")
 }
 
-// TestHint_GoldenV1 pins the hint format (DD 2.2.2): HintWriter produces
-// exactly the golden bytes, and ReadHint gives back the entries.
-func TestHint_GoldenV1(t *testing.T) {
+// TestHint_GoldenV2 pins the hint format v2 (DD 2.2.2): HintWriter
+// produces exactly the golden bytes, and ReadHint gives back the entries,
+// the tombstone included.
+func TestHint_GoldenV2(t *testing.T) {
 	t.Parallel()
-	golden := readGolden(t, "hint_v1.hex")
+	golden := readGolden(t, "hint_v2.hex")
 	var w HintWriter
 	for _, e := range goldenHintEntries() {
 		require.NoError(t, w.Add(e))
 	}
-	assert.Equal(t, 2, w.Len())
-	assert.Equal(t, golden, w.Finish(goldenHintDataID, goldenHintDataSize), "the hint format changed")
+	assert.Equal(t, 3, w.Len())
+	assert.Equal(t, golden, w.Finish(goldenHintData(), goldenHintDataSize), "the hint format changed")
 
-	got, err := collectHint(golden, goldenHintDataID, goldenHintDataSize, 0)
+	got, err := collectHint(golden, goldenHintData(), goldenHintDataSize, 0)
 	require.NoError(t, err)
 	assert.Equal(t, goldenHintEntries(), got)
 }
 
-// TestHint_RoundTripAnyChunk: random tiling entries read back the same
-// whatever the chunk size, including chunks smaller than one entry.
+// TestHint_RoundTripAnyChunk: random tiling entries, PUTs and tombstones,
+// read back the same whatever the chunk size, including chunks smaller
+// than one entry.
 func TestHint_RoundTripAnyChunk(t *testing.T) {
 	t.Parallel()
 	rng := testRand(t)
@@ -81,28 +85,33 @@ func TestHint_RoundTripAnyChunk(t *testing.T) {
 		for i := range key {
 			key[i] = byte(rng.Uint32())
 		}
-		e := HintEntry{Key: key, Timestamp: rng.Uint64(), ValueSize: uint32(rng.IntN(100))}
+		e := HintEntry{Key: key, Timestamp: rng.Uint64(), Type: TypePut, ValueSize: uint32(rng.IntN(100))}
+		if rng.IntN(4) == 0 {
+			e.Type, e.ValueSize = TypeDelete, 0
+		}
 		e.ValueOffset = ValueOffset(next, len(key))
 		next += RecordSize(len(key), e.ValueSize)
 		require.NoError(t, w.Add(e))
 		want = append(want, e)
 	}
-	data := w.Finish(3, next)
+	data := CompactFile(Interval{Lo: 1, Hi: 2}, 3)
+	hint := w.Finish(data, next)
 	for _, chunk := range []int{1, HintEntryHeaderSize, 50, 4096, DefaultScanChunkSize} {
-		got, err := collectHint(data, 3, next, chunk)
+		got, err := collectHint(hint, data, next, chunk)
 		require.NoError(t, err, "chunk %d", chunk)
 		assert.Equal(t, want, got, "chunk %d", chunk)
 	}
 }
 
-// TestHint_EmptyOutput: a merge with nothing live writes a 0-byte data
-// file and a hint with no entries, which is trusted.
+// TestHint_EmptyOutput: a merge with nothing to keep writes a 0-byte data
+// file and a hint with no entries, which is trusted (DD 2.5.2).
 func TestHint_EmptyOutput(t *testing.T) {
 	t.Parallel()
 	var w HintWriter
-	data := w.Finish(9, 0)
-	assert.Len(t, data, HintHeaderSize+HintTrailerSize)
-	got, err := collectHint(data, 9, 0, 0)
+	data := CompactFile(Interval{Lo: 4, Hi: 8}, 9)
+	hint := w.Finish(data, 0)
+	assert.Len(t, hint, HintHeaderSize+HintTrailerSize)
+	got, err := collectHint(hint, data, 0, 0)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -114,7 +123,8 @@ type hintEdit func(b []byte) []byte
 const (
 	goldenEntry1 = HintHeaderSize
 	goldenEntry2 = goldenEntry1 + HintEntryHeaderSize + 2
-	goldenTrl    = goldenEntry2 + HintEntryHeaderSize + 4
+	goldenEntry3 = goldenEntry2 + HintEntryHeaderSize + 4
+	goldenTrl    = goldenEntry3 + HintEntryHeaderSize + 4
 )
 
 func resealHeader(b []byte) {
@@ -131,6 +141,15 @@ func resealEntry(b []byte, off, keyLen int) {
 	binary.LittleEndian.PutUint32(e[entCRC:], crc32.ChecksumIEEE(e[entTimestamp:]))
 }
 
+// setHeader32 sets a uint32 header field and reseals the header.
+func setHeader32(field int, v uint32) hintEdit {
+	return func(b []byte) []byte {
+		binary.LittleEndian.PutUint32(b[field:], v)
+		resealHeader(b)
+		return b
+	}
+}
+
 // setEntry64 sets a uint64 field of the entry at off and reseals it.
 func setEntry64(off, field, keyLen int, v uint64) hintEdit {
 	return func(b []byte) []byte {
@@ -144,6 +163,15 @@ func setEntry64(off, field, keyLen int, v uint64) hintEdit {
 func setEntry32(off, field, keyLen int, v uint32) hintEdit {
 	return func(b []byte) []byte {
 		binary.LittleEndian.PutUint32(b[off+field:], v)
+		resealEntry(b, off, keyLen)
+		return b
+	}
+}
+
+// setEntryType sets the Type byte of the entry at off and reseals it.
+func setEntryType(off, keyLen int, v byte) hintEdit {
+	return func(b []byte) []byte {
+		b[off+entType] = v
 		resealEntry(b, off, keyLen)
 		return b
 	}
@@ -168,13 +196,19 @@ func trustRuleCases() []struct {
 	}{
 		{"shorter than header and trailer", func(b []byte) []byte { return b[:HintHeaderSize+HintTrailerSize-1] }, hintShortFile},
 		{"header magic", flip(0), hintHeaderMagic},
-		{"header crc", flip(hdrCRC), hintHeaderCRC},
-		{"header crc covers the data size", flip(hdrDataSize), hintHeaderCRC},
-		{"data file id", func(b []byte) []byte {
-			binary.LittleEndian.PutUint32(b[hdrDataID:], goldenHintDataID+1)
+		{"v1 magic", func(b []byte) []byte {
+			// A v1 header is shorter, so its CRC would fail too: the magic
+			// is checked first and names the real reason (DD 2.2.2).
+			copy(b, hintMagicV1)
 			resealHeader(b)
 			return b
-		}, hintDataID},
+		}, hintOldVersion},
+		{"header crc", flip(hdrCRC), hintHeaderCRC},
+		{"header crc covers the data size", flip(hdrDataSize), hintHeaderCRC},
+		{"header crc covers the interval", flip(hdrHi), hintHeaderCRC},
+		{"data file id", setHeader32(hdrDataID, 10), hintDataID},
+		{"interval lo", setHeader32(hdrLo, 2), hintInterval},
+		{"interval hi", setHeader32(hdrHi, 6), hintInterval},
 		{"data file size", func(b []byte) []byte {
 			binary.LittleEndian.PutUint64(b[hdrDataSize:], uint64(goldenHintDataSize+1))
 			resealHeader(b)
@@ -184,22 +218,26 @@ func trustRuleCases() []struct {
 		{"trailer crc", flip(goldenTrl + trlCRC), hintTrailerCRC},
 		{"entry crc", flip(goldenEntry1 + entKey), hintEntryCRC},
 		{"entry crc covers the value offset", flip(goldenEntry2 + entValueOffset), hintEntryCRC},
+		{"entry crc covers the type", flip(goldenEntry3 + entType), hintEntryCRC},
 		{"empty key", setEntry32(goldenEntry1, entKeySize, 2, 0), hintEmptyKey},
+		{"type 0", setEntryType(goldenEntry1, 2, 0), hintEntryType},
+		{"type 3", setEntryType(goldenEntry3, 4, 3), hintEntryType},
+		{"tombstone with a value", setEntry32(goldenEntry2, entValueSize, 4, 1), hintTombValue},
 		{"key longer than the file", setEntry32(goldenEntry1, entKeySize, 2, 0xFFFFFFFF), hintShortEntry},
 		{"first record not at offset 0", setEntry64(goldenEntry1, entValueOffset, 2, 24), hintTiling},
 		{"gap between records", setEntry64(goldenEntry2, entValueOffset, 4, 54), hintTiling},
-		{"overlapping records", setEntry64(goldenEntry2, entValueOffset, 4, 52), hintTiling},
+		{"overlapping records", setEntry64(goldenEntry3, entValueOffset, 4, 77), hintTiling},
 		{"negative value offset", setEntry64(goldenEntry1, entValueOffset, 2, 1<<63), hintTiling},
-		{"record past the data file", setEntry32(goldenEntry2, entValueSize, 4, 1), hintTiling},
+		{"record past the data file", setEntry32(goldenEntry3, entValueSize, 4, 1), hintTiling},
 		{"records end before the data file", func(b []byte) []byte {
-			// Drop entry 2 and fix the count: tiling alone is broken.
-			out := append(append([]byte{}, b[:goldenEntry2]...), b[goldenTrl:]...)
-			binary.LittleEndian.PutUint32(out[len(out)-HintTrailerSize+trlCount:], 1)
+			// Drop entry 3 and fix the count: tiling alone is broken.
+			out := append(append([]byte{}, b[:goldenEntry3]...), b[goldenTrl:]...)
+			binary.LittleEndian.PutUint32(out[len(out)-HintTrailerSize+trlCount:], 2)
 			resealTrailer(out)
 			return out
 		}, hintTiling},
 		{"entry count", func(b []byte) []byte {
-			binary.LittleEndian.PutUint32(b[goldenTrl+trlCount:], 3)
+			binary.LittleEndian.PutUint32(b[goldenTrl+trlCount:], 4)
 			resealTrailer(b)
 			return b
 		}, hintEntryCount},
@@ -217,30 +255,46 @@ func trustRuleCases() []struct {
 // hint with ErrBadHint naming that rule, at every chunk size.
 func TestHint_TrustRules(t *testing.T) {
 	t.Parallel()
-	golden := readGolden(t, "hint_v1.hex")
+	golden := readGolden(t, "hint_v2.hex")
 	for _, c := range trustRuleCases() {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			data := c.edit(bytes.Clone(golden))
 			for _, chunk := range []int{1, 40, 0} {
-				_, err := collectHint(data, goldenHintDataID, goldenHintDataSize, chunk)
+				_, err := collectHint(data, goldenHintData(), goldenHintDataSize, chunk)
 				requireHintRule(t, err, c.rule)
 			}
 		})
 	}
 }
 
-// TestHint_RejectsWrongDataFile: the same hint checked against another
-// file ID or a data file of another size is rejected.
+// TestHint_RejectsWrongDataFile (DD 2.4.6): the same hint checked against
+// a file with another ID, another interval in its name, or another size is
+// rejected.
 func TestHint_RejectsWrongDataFile(t *testing.T) {
 	t.Parallel()
-	golden := readGolden(t, "hint_v1.hex")
-	_, err := collectHint(golden, goldenHintDataID+1, goldenHintDataSize, 0)
-	requireHintRule(t, err, hintDataID)
-	_, err = collectHint(golden, goldenHintDataID, goldenHintDataSize-1, 0)
-	requireHintRule(t, err, hintDataSize)
-	_, err = collectHint(golden, goldenHintDataID, -1, 0)
-	requireHintRule(t, err, hintDataSize)
+	golden := readGolden(t, "hint_v2.hex")
+	right := goldenHintData()
+	cases := []struct {
+		name string
+		data FileName
+		size int64
+		rule hintRule
+	}{
+		{"other id", CompactFile(right.Interval(), 10), goldenHintDataSize, hintDataID},
+		{"other lo", CompactFile(Interval{Lo: 2, Hi: 5}, 9), goldenHintDataSize, hintInterval},
+		{"other hi", CompactFile(Interval{Lo: 3, Hi: 6}, 9), goldenHintDataSize, hintInterval},
+		{"a segment with the same id", FileName{Kind: KindSegment, ID: 9}, goldenHintDataSize, hintInterval},
+		{"smaller file", right, goldenHintDataSize - 1, hintDataSize},
+		{"negative size", right, -1, hintDataSize},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := collectHint(golden, c.data, c.size, 0)
+			requireHintRule(t, err, c.rule)
+		})
+	}
 }
 
 // failingReaderAt fails every read at or past failFrom.
@@ -262,10 +316,10 @@ func (r failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // header, the trailer or an entry also rejects the hint, keeping the cause.
 func TestHint_ReadErrorIsBadHint(t *testing.T) {
 	t.Parallel()
-	golden := readGolden(t, "hint_v1.hex")
-	for _, failFrom := range []int64{0, goldenEntry1 + 1, goldenEntry2 + 1, int64(len(golden)) - 1} {
+	golden := readGolden(t, "hint_v2.hex")
+	for _, failFrom := range []int64{0, goldenEntry1 + 1, goldenEntry2 + 1, goldenEntry3 + 1, int64(len(golden)) - 1} {
 		r := failingReaderAt{data: golden, failFrom: failFrom}
-		err := readHint(r, int64(len(golden)), goldenHintDataID, goldenHintDataSize, 1,
+		err := readHint(r, int64(len(golden)), goldenHintData(), goldenHintDataSize, 1,
 			func(HintEntry) error { return nil })
 		requireHintRule(t, err, hintReadFailed)
 		require.ErrorIs(t, err, errHintRead)
@@ -275,18 +329,29 @@ func TestHint_ReadErrorIsBadHint(t *testing.T) {
 // TestHint_CallbackErrorPassesThrough: fn's own error is not a bad hint.
 func TestHint_CallbackErrorPassesThrough(t *testing.T) {
 	t.Parallel()
-	golden := readGolden(t, "hint_v1.hex")
+	golden := readGolden(t, "hint_v2.hex")
 	stop := errors.New("stop")
-	err := readHint(bytes.NewReader(golden), int64(len(golden)), goldenHintDataID, goldenHintDataSize, 0,
+	err := readHint(bytes.NewReader(golden), int64(len(golden)), goldenHintData(), goldenHintDataSize, 0,
 		func(HintEntry) error { return stop })
 	require.ErrorIs(t, err, stop)
 	assert.NotErrorIs(t, err, ErrBadHint)
 }
 
-// TestHint_WriterRejectsEmptyKey: an entry without a key is a caller bug.
-func TestHint_WriterRejectsEmptyKey(t *testing.T) {
+// TestHint_WriterRejectsBadEntries: an entry without a key, with an
+// unknown type, or a tombstone with a value is a caller bug.
+func TestHint_WriterRejectsBadEntries(t *testing.T) {
 	t.Parallel()
-	var w HintWriter
-	require.ErrorIs(t, w.Add(HintEntry{ValueOffset: HeaderSize}), ErrInvalidRecord)
-	assert.Zero(t, w.Len(), "nothing was added")
+	for _, c := range []struct {
+		name string
+		e    HintEntry
+	}{
+		{"empty key", HintEntry{Type: TypePut, ValueOffset: HeaderSize}},
+		{"type 0", HintEntry{Key: []byte("k"), ValueOffset: HeaderSize + 1}},
+		{"type 3", HintEntry{Key: []byte("k"), Type: 3, ValueOffset: HeaderSize + 1}},
+		{"tombstone with a value", HintEntry{Key: []byte("k"), Type: TypeDelete, ValueSize: 1, ValueOffset: HeaderSize + 1}},
+	} {
+		var w HintWriter
+		require.ErrorIs(t, w.Add(c.e), ErrInvalidRecord, c.name)
+		assert.Zero(t, w.Len(), "%s: nothing was added", c.name)
+	}
 }

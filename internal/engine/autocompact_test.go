@@ -360,5 +360,6 @@ func TestStats_CompactionsCount(t *testing.T) {
 	e = reopen(t, fsys, fsys, testDir, opts)
 	assert.Zero(t, e.Stats().Compactions)
 	h.check(t, e)
-	assert.NotContains(t, mustList(t, fsys, testDir), storage.CompactTmpName(0))
+	assert.Empty(t, filesOfKind(t, fsys, testDir, func(k storage.FileKind) bool { return k == storage.KindCompactTmp }),
+		"the failed merge left no .tmp after recovery")
 }

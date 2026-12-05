@@ -174,9 +174,10 @@ func (e *Engine) appendLocked(r *request) error {
 	if err != nil {
 		return fmt.Errorf("engine: append: %w", err)
 	}
-	// On disk now, even if the batch fsync fails: diskBytes follows the
-	// file, KeyDir follows the outcome.
+	// On disk now, even if the batch fsync fails: diskBytes and the file's
+	// Size follow the file, KeyDir follows the outcome.
 	e.diskBytes.Add(int64(len(r.frame)))
+	e.files.of(fileID).Size += int64(len(r.frame))
 	r.entry.FileID = fileID
 	r.entry.ValueOffset = storage.ValueOffset(off, len(r.key))
 	return nil
@@ -233,10 +234,13 @@ func (e *Engine) liveLocked(key []byte, overlay map[string]bool) bool {
 	return ok
 }
 
-// applyLocked is the only writer of KeyDir and liveBytes (ARCHITECTURE §4):
-// a PUT points key at entry, a DELETE removes key, and liveBytes moves by
-// the same records. The commit leader and replay both call it. e.mu must be
-// held, or the engine not yet shared (Open).
+// applyLocked updates KeyDir, liveBytes and the file counters together
+// (ARCHITECTURE §4): a PUT points key at entry and moves its size into Live
+// of entry's file, a DELETE removes key and adds the tombstone's size to
+// Tomb of entry's file; either way the replaced entry's size leaves Live of
+// its file. entry.FileID is where the record lies, for both kinds. The
+// commit leader, replay and hint loading call it. e.mu must be held, or the
+// engine not yet shared (Open).
 func (e *Engine) applyLocked(key []byte, op storage.RecordType, entry index.Entry) {
 	var (
 		prev    index.Entry
@@ -247,11 +251,15 @@ func (e *Engine) applyLocked(key []byte, op storage.RecordType, entry index.Entr
 	case storage.TypePut:
 		prev, existed = e.keydir.Put(key, entry)
 		added = storage.RecordSize(len(key), entry.ValueSize)
+		e.files.of(entry.FileID).Live += added
 	case storage.TypeDelete:
 		prev, existed = e.keydir.Delete(key)
+		e.files.of(entry.FileID).Tomb += storage.RecordSize(len(key), 0)
 	}
 	if existed {
-		added -= storage.RecordSize(len(key), prev.ValueSize)
+		size := storage.RecordSize(len(key), prev.ValueSize)
+		added -= size
+		e.files.of(prev.FileID).Live -= size
 	}
 	e.liveBytes.Add(added)
 }

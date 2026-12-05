@@ -248,7 +248,7 @@ func (s *Store) Drop(ids []uint32) error {
 	for _, seg := range dropped {
 		errs = append(errs, seg.close())
 		if seg.name.Kind == KindCompact {
-			errs = append(errs, s.removeHint(seg.name.ID))
+			errs = append(errs, s.removeHint(seg.name))
 		}
 		if err := s.fsys.Remove(seg.path); err != nil {
 			errs = append(errs, fmt.Errorf("storage: remove %s: %w", seg.path, err))

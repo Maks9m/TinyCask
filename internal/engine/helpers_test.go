@@ -87,7 +87,9 @@ func openSim(tb testing.TB) (*Engine, *simfs.SimFS) {
 //  1. and 2. checkInvariants: KeyDir equals the log, every entry decodes;
 //  3. no byte range recovery removed held a whole valid record;
 //  4. every data file's synced size equals its size;
-//  5. checkReadOnlyOwner.
+//  5. checkReadOnlyOwner;
+//
+// plus checkCounters: the file counters equal a recount from disk (DD 2.5).
 //
 // sim is the test's SimFS for check 4; pass nil on OSFS, which cannot report
 // a synced size.
@@ -99,6 +101,7 @@ func reopen(tb testing.TB, fsys vfs.FS, sim *simfs.SimFS, dir string, opts Optio
 	tb.Cleanup(func() { require.NoError(tb, e.Close()) })
 
 	checkInvariants(tb, fsys, dir, e)
+	checkCounters(tb, fsys, dir, e)
 	checkRemovedRanges(tb, before, snapshot(tb, fsys, dir))
 	if sim != nil {
 		checkSynced(tb, sim, fsys, dir)
@@ -185,9 +188,30 @@ func numKey(i int) string { return fmt.Sprintf("key-%02d", i) }
 
 func seg(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindSegment, ID: id} }
 
-func compact(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindCompact, ID: id} }
+// compact is compact_<lo>_<hi>_<id>.data.
+func compact(lo, hi, id uint32) storage.FileName {
+	return storage.CompactFile(storage.Interval{Lo: lo, Hi: hi}, id)
+}
 
-func tmp(id uint32) storage.FileName { return storage.FileName{Kind: storage.KindCompactTmp, ID: id} }
+// tmp is compact_<lo>_<hi>_<id>.tmp.
+func tmp(lo, hi, id uint32) storage.FileName {
+	return compact(lo, hi, id).WithKind(storage.KindCompactTmp)
+}
+
+// merged is the output M of a full merge in a directory whose first file
+// is seg 1: the roll sealed segment M-1, so the window is [1, M-1]
+// (DD 2.5.1).
+func merged(m uint32) storage.FileName { return compact(firstSegmentID, m-1, m) }
+
+// mergedName, mergedTmpName, mergedHintName and mergedHintTmpName are the
+// base names of merged(m) and its siblings.
+func mergedName(m uint32) string { return merged(m).String() }
+
+func mergedTmpName(m uint32) string { return merged(m).WithKind(storage.KindCompactTmp).String() }
+
+func mergedHintName(m uint32) string { return merged(m).WithKind(storage.KindHint).String() }
+
+func mergedHintTmpName(m uint32) string { return merged(m).WithKind(storage.KindHintTmp).String() }
 
 func putRec(key, value string) storage.Record {
 	return storage.Record{

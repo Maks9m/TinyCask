@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
@@ -72,7 +71,7 @@ func crashPoints(t *testing.T) []crashPoint {
 	require.Greater(t, len(points), 20, "the merge has many steps")
 	hintSteps := make(map[simfs.Op]bool)
 	for _, p := range points {
-		if p.base == storage.HintTmpName(mergeOutputID) {
+		if p.base == mergedHintTmpName(mergeOutputID) {
 			hintSteps[p.op] = true
 		}
 	}

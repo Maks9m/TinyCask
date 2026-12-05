@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
@@ -58,7 +57,7 @@ func TestFault_HintRecoveryRead(t *testing.T) {
 			assert.False(t, sim.Disarm(c.op), "the fault fired")
 
 			assert.True(t, logs.has(warnHintRejected), "a warning is logged")
-			assert.NotContains(t, mustList(t, sim, testDir), storage.HintName(mergeOutputID), "the hint is deleted at step 5")
+			assert.NotContains(t, mustList(t, sim, testDir), mergedHintName(mergeOutputID), "the hint is deleted at step 5")
 			assert.Equal(t, want, keydirOf(e, h))
 			assert.Equal(t, wantLive, e.liveBytes.Load())
 			checkInvariants(t, sim, testDir, e)
@@ -99,7 +98,7 @@ func TestFault_HintRecoverySizeData(t *testing.T) {
 			requireLockFree(t, sim, testDir)
 
 			e, atOpen, _ := reopenCounting(t, sim, opts)
-			assert.Zero(t, atOpen[storage.CompactName(mergeOutputID)], "the hint is still trusted")
+			assert.Zero(t, atOpen[mergedName(mergeOutputID)], "the hint is still trusted")
 			h.check(t, e)
 		})
 	}
@@ -114,7 +113,7 @@ func TestFault_HintRecoveryRemoveRejected(t *testing.T) {
 			sim := simfs.New()
 			opts := testOptions(limits{})
 			h := buildHinted(t, sim, opts)
-			path := filepath.Join(testDir, storage.HintName(mergeOutputID))
+			path := filepath.Join(testDir, mergedHintName(mergeOutputID))
 			bad := readFile(t, sim, path)
 			bad[0] ^= 0x01 // header magic
 			rewriteFile(t, sim, path, bad)
@@ -130,12 +129,12 @@ func TestFault_HintRecoveryRemoveRejected(t *testing.T) {
 			if op == simfs.OpRemove {
 				assert.Equal(t, before, after, "nothing changed")
 			} else {
-				assert.NotContains(t, after, storage.HintName(mergeOutputID))
+				assert.NotContains(t, after, mergedHintName(mergeOutputID))
 			}
 			requireLockFree(t, sim, testDir)
 
 			e = reopen(t, sim, sim, testDir, opts)
-			assert.NotContains(t, mustList(t, sim, testDir), storage.HintName(mergeOutputID))
+			assert.NotContains(t, mustList(t, sim, testDir), mergedHintName(mergeOutputID))
 			h.check(t, e)
 		})
 	}

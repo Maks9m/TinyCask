@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -15,19 +16,36 @@ import (
 // import vfs (ARCHITECTURE §2), so every file it touches goes through here,
 // and a failed fsync damages the Store like any other (DD 2.5.7, DD 2.7.3).
 
-// SealedIDs returns the IDs of every sealed file in the set (every file but
-// the active segment), ascending: the inputs of a compaction, which always
-// merges all of them (DD 2.5.1).
-func (s *Store) SealedIDs() []uint32 {
+// SealedFiles returns every sealed file in the set (every file but the
+// active segment) in replay order, by ascending interval (DD 2.1, Storage
+// item 8; ARCHITECTURE §6).
+//
+// Intervals overlap only between a compaction's Register and its Drop,
+// when the output and its window are both in the set; ties are then
+// broken by Hi and ID so the order is still deterministic.
+func (s *Store) SealedFiles() []FileName {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var ids []uint32
-	for id, seg := range s.segs {
+	var names []FileName
+	for _, seg := range s.segs {
 		if seg != s.active && seg.sealed.Load() {
-			ids = append(ids, id)
+			names = append(names, seg.name)
 		}
 	}
-	slices.Sort(ids)
+	slices.SortFunc(names, func(a, b FileName) int {
+		ia, ib := a.Interval(), b.Interval()
+		return cmp.Or(cmp.Compare(ia.Lo, ib.Lo), cmp.Compare(ia.Hi, ib.Hi), cmp.Compare(a.ID, b.ID))
+	})
+	return names
+}
+
+// SealedIDs returns the IDs of SealedFiles, in the same replay order.
+func (s *Store) SealedIDs() []uint32 {
+	names := s.SealedFiles()
+	ids := make([]uint32, len(names))
+	for i, n := range names {
+		ids[i] = n.ID
+	}
 	return ids
 }
 
@@ -71,15 +89,15 @@ func (r setReader) ReadAt(p []byte, off int64) (int, error) {
 	return r.seg.f.ReadAt(p, off)
 }
 
-// CompactOutput is a compaction output being written: compact_<id>.tmp until
-// Commit renames it to compact_<id>.data (ARCHITECTURE §5.5 steps 2–3). Not
-// safe for concurrent use; one compactor owns it. Every exit path ends in a
-// successful Commit or in Abort.
+// CompactOutput is a compaction output being written: compact_<lo>_<hi>_<id>.tmp
+// until Commit renames it to compact_<lo>_<hi>_<id>.data (ARCHITECTURE §5.5
+// steps 2–3). Not safe for concurrent use; one compactor owns it. Every
+// exit path ends in a successful Commit or in Abort.
 type CompactOutput struct {
 	s     *Store
-	id    uint32
-	tmp   string // path of compact_<id>.tmp
-	final string // path of compact_<id>.data
+	name  FileName // the .data file Commit produces
+	tmp   string   // path of the .tmp
+	final string   // path of the .data
 	f     vfs.File
 	size  int64
 
@@ -89,23 +107,26 @@ type CompactOutput struct {
 	aborted bool
 }
 
-// CreateCompactOutput creates compact_<id>.tmp for a compaction whose output
-// gets id. id must be free and below the active segment's (DD 2.5.1). No
-// directory sync: until the rename the file may vanish in a crash, and
-// recovery deletes a stray .tmp anyway (DD 2.4.2).
-func (s *Store) CreateCompactOutput(id uint32) (*CompactOutput, error) {
+// CreateCompactOutput creates the .tmp of compaction output name, a
+// KindCompact name whose interval is the window's (DD 2.5.2). Its ID must
+// be free (DD 2.5.1). No directory sync: until the rename the file may
+// vanish in a crash, and recovery deletes a stray .tmp anyway (DD 2.4.2).
+func (s *Store) CreateCompactOutput(name FileName) (*CompactOutput, error) {
+	if name.Kind != KindCompact {
+		return nil, fmt.Errorf("storage: compaction output %s is of kind %v", name, name.Kind)
+	}
 	if err := s.writable(); err != nil {
 		return nil, err
 	}
-	if err := s.checkAdd(id, addSealed, nil); err != nil {
+	if err := s.checkAdd(name.ID, addSealed, nil); err != nil {
 		return nil, err
 	}
-	tmp := filepath.Join(s.dir, CompactTmpName(id))
+	tmp := filepath.Join(s.dir, name.WithKind(KindCompactTmp).String())
 	f, err := s.fsys.Create(tmp)
 	if err != nil {
 		return nil, fmt.Errorf("storage: create %s: %w", tmp, err)
 	}
-	return &CompactOutput{s: s, id: id, tmp: tmp, final: filepath.Join(s.dir, CompactName(id)), f: f}, nil
+	return &CompactOutput{s: s, name: name, tmp: tmp, final: filepath.Join(s.dir, name.String()), f: f}, nil
 }
 
 // Append writes one encoded record with one Write and returns its offset.
@@ -162,8 +183,9 @@ func (o *CompactOutput) Commit() error {
 	return o.s.syncDir()
 }
 
-// Name returns the file Commit produces, compact_<id>.data, for Register.
-func (o *CompactOutput) Name() FileName { return FileName{Kind: KindCompact, ID: o.id} }
+// Name returns the file Commit produces, compact_<lo>_<hi>_<id>.data, for
+// Register.
+func (o *CompactOutput) Name() FileName { return o.name }
 
 // Abort closes and removes compact_<id>.tmp, unless Commit already renamed
 // it (then the file is a finished output and stays). Idempotent. No
@@ -205,13 +227,13 @@ func (o *CompactOutput) WriteHint(w *HintWriter) error {
 	if err := o.s.writable(); err != nil {
 		return err
 	}
-	tmp := filepath.Join(o.s.dir, HintTmpName(o.id))
+	tmp := filepath.Join(o.s.dir, o.name.WithKind(KindHintTmp).String())
 	f, err := o.s.fsys.Create(tmp)
 	if err != nil {
 		// Create made nothing to clean up.
 		return fmt.Errorf("storage: create %s: %w", tmp, err)
 	}
-	data := w.Finish(o.id, o.size)
+	data := w.Finish(o.name, o.size)
 	n, err := f.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
@@ -229,7 +251,7 @@ func (o *CompactOutput) WriteHint(w *HintWriter) error {
 		err = fmt.Errorf("storage: close %s: %w", tmp, err)
 		return errors.Join(err, o.s.discardHint(nil, tmp))
 	}
-	final := filepath.Join(o.s.dir, HintName(o.id))
+	final := filepath.Join(o.s.dir, o.name.WithKind(KindHint).String())
 	if err := o.s.fsys.Rename(tmp, final); err != nil {
 		err = fmt.Errorf("storage: rename %s to %s: %w", tmp, final, err)
 		return errors.Join(err, o.s.discardHint(nil, tmp))
@@ -254,11 +276,11 @@ func (s *Store) discardHint(f vfs.File, tmp string) error {
 	return errors.Join(errs...)
 }
 
-// removeHint deletes compact_<id>.hint; a missing hint is fine, since a
-// merge may have finished without one (DD 2.5.4). The caller syncs the
+// removeHint deletes the hint of output data; a missing hint is fine, since
+// a merge may have finished without one (DD 2.5.4). The caller syncs the
 // directory.
-func (s *Store) removeHint(id uint32) error {
-	path := filepath.Join(s.dir, HintName(id))
+func (s *Store) removeHint(data FileName) error {
+	path := filepath.Join(s.dir, data.WithKind(KindHint).String())
 	if err := s.fsys.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("storage: remove %s: %w", path, err)
 	}
