@@ -255,7 +255,7 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 - **Sealed ⇒ synced:** `Store` has one sealing operation, "`Sync`, then mark sealed", used by `Roll` and `Register`. No other code sets the flag.
 - The interval fsync grabs the active file under the writer lock, releases it, then calls `Sync` outside the lock so writers are not stalled.
 - Files are closed only after they are removed from the Store under its write lock, which guarantees no read is in flight on them.
-- **Test hooks:** unexported no-op function fields in `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`) and in the compactor's options (`afterCopy`, `afterSwap`). Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
+- **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCopy`, `afterSwap`), so the engine's public API exposes none. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
 - Goroutines: accept loop, one per connection, fsync ticker (`sync=interval` only), compaction ticker, a running compaction. Every one is tied to a `context.Context` and a `sync.WaitGroup`; `Close`/shutdown waits for all of them. No goroutine outlives its owner.
 - Shared flags (`closed`, compaction-running) and counters are `sync/atomic`.
 
@@ -278,7 +278,7 @@ Appends are one unbuffered `Write` per record, so an acknowledged write always s
 
 ## 8. Error handling
 
-- Engine sentinels: `ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning` (DD 2.3.3.4).
+- Engine sentinels: `ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning` (DD 2.3.3.4). The one exception: a `Compact` stopped by the caller's context returns that context's error, wrapped; one stopped by `Close` returns `ErrClosed` (`engine/compact.go`, `compactError`).
 - Lower-layer sentinels: `vfs.ErrNoSpace`, `vfs.ErrLocked`, `storage.ErrCorrupt`, `storage.ErrBadFileName`, `storage.ErrBadHint`, `storage.ErrFileNotFound`, `storage.ErrStoreDamaged`, `storage.ErrIDsExhausted`, `storage.ErrConcurrentWrite`, `storage.ErrStoreClosed`.
 - **Translation at the boundary** (`engine/errors.go`) happens in two stages:
   1. If the store refuses writes after the call, the error is `ErrReadOnly` wrapping the cause, whatever the cause was (DD 2.3.3.3). This check is structural, so no table order can make "no space" win.

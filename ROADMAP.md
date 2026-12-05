@@ -202,7 +202,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && make fuzz && make mutate && ! grep -rn 'invariant [0-9]' internal .golangci.yml`
 
 ## G5 — Compactor (3.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/compactor`
 - **Goal:** DD 2.5 end to end (without the hint file), callable as `Engine.Compact`, crash-safe at every step and race-free with `Get`. Replaces T3.1 and T3.2.
 - **Read first:** DD 2.3.2.5, 2.5, 2.7.3, 3.3 (scenario 2); ARCHITECTURE §4 (`UpdateIfBatch`), §5.5, §6.
