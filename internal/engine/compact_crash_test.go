@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
@@ -22,6 +23,10 @@ import (
 // tornWriteOffset is how far into a record a torn write stops: inside the
 // header, so the cut record is never whole.
 const tornWriteOffset = 10
+
+// mergeOutputID is M for the merge of a fresh buildCompactable directory:
+// its four segments roll to 6, reserving 5.
+const mergeOutputID = 5
 
 // crashPoint is one place to crash: before the nth call of op (counted from
 // the start of Compact), optionally tearing that call if it is a write.
@@ -65,6 +70,16 @@ func crashPoints(t *testing.T) []crashPoint {
 		}
 	}
 	require.Greater(t, len(points), 20, "the merge has many steps")
+	hintSteps := make(map[simfs.Op]bool)
+	for _, p := range points {
+		if p.base == storage.HintTmpName(mergeOutputID) {
+			hintSteps[p.op] = true
+		}
+	}
+	// DD 3.4 property 7: the sweep covers every step of hint writing.
+	for _, op := range []simfs.Op{simfs.OpCreate, simfs.OpWrite, simfs.OpSync, simfs.OpClose, simfs.OpRename} {
+		require.True(t, hintSteps[op], "no crash point at %s of the hint", op)
+	}
 	return points
 }
 
@@ -124,10 +139,12 @@ func restartModes() []struct {
 }
 
 // TestCrash_InterruptedCompaction (DD 3.3 scenario 2; DD 2.4.2, DD 2.5.3,
-// DD 2.5.7, DD 2.7.2): for every write, sync, rename, remove and other
-// logged step of one merge, and after its last step, crash there and
-// restart three ways. The recovered engine equals the model and passes
-// every reopen check.
+// DD 2.5.4, DD 2.5.7, DD 2.7.2): for every write, sync, rename, remove and
+// other logged step of one merge, hint writing included, and after its
+// last step, crash there and restart three ways. The recovered engine
+// equals the model and passes every reopen check; checkInvariants compares
+// a KeyDir loaded from a surviving hint with a full scan (DD 3.4,
+// property 7).
 func TestCrash_InterruptedCompaction(t *testing.T) {
 	points := crashPoints(t)
 	// The extra point crashes after the merge has finished.

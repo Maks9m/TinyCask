@@ -53,6 +53,10 @@ type Result struct {
 	// Committed is true once compact_<M>.data exists and is durable: from
 	// then on it supersedes every input on disk (DD 2.4.2).
 	Committed bool
+	// HintErr is why the merge finished without compact_<M>.hint, or nil
+	// if the hint was written. Only a failure that left the Store writable
+	// lands here; a failed fsync fails the merge instead (DD 2.5.4).
+	HintErr error
 	// InputBytes and OutputBytes are the sizes read and written.
 	InputBytes, OutputBytes int64
 }
@@ -60,19 +64,20 @@ type Result struct {
 // Run merges job's inputs into compact_<M>.data (ARCHITECTURE §5.5 steps
 // 2–7). It holds no engine lock: Put, Delete and Get run alongside it.
 //
-//  2. copy every live PUT record to compact_<M>.tmp;
+//  2. copy every live PUT record to compact_<M>.tmp, adding its hint entry;
 //  3. Sync, Rename to compact_<M>.data, SyncDir;
+//  4. write compact_<M>.hint the same way (DD 2.5.4);
 //  5. register the output as sealed file M;
 //  6. swap KeyDir in batches of at most index.MaxBatch, condition
 //     FileID < M, so writes made during the merge win;
-//  7. drop the inputs and sync the directory.
-//
-// Step 4, the hint file, is not written yet.
+//  7. drop the inputs and their hints, and sync the directory.
 //
 // Failures (DD 2.5.7): before the commit, a canceled ctx or any error
 // removes the .tmp and changes nothing else; a failed Sync or SyncDir also
 // damages the Store. After the commit ctx is ignored, since the remaining
 // steps are short and the output already supersedes the inputs on disk.
+// The hint is optional: a failure that leaves the Store writable is kept
+// in Result.HintErr and the merge goes on without a hint.
 func Run(ctx context.Context, job Job) (Result, error) {
 	if err := job.check(); err != nil {
 		return Result{}, err
@@ -84,7 +89,8 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("compactor: %w", err)
 	}
-	res, pending, err := copyLive(ctx, job, out)
+	hint := &storage.HintWriter{}
+	res, pending, err := copyLive(ctx, job, out, hint)
 	if err == nil {
 		runHook(job.AfterCopy)
 		if err = ctx.Err(); err != nil {
@@ -99,6 +105,12 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	}
 	res.Committed = true
 
+	if err = out.WriteHint(hint); err != nil {
+		if !job.Store.Writable() {
+			return res, fmt.Errorf("compactor: hint: %w", err)
+		}
+		res.HintErr = err
+	}
 	if err = job.Store.Register(out.Name()); err != nil {
 		return res, fmt.Errorf("compactor: register %s: %w", out.Name(), err)
 	}
@@ -132,8 +144,9 @@ func (job Job) check() error {
 // copyLive scans the inputs in ascending ID order and appends every live
 // PUT record to out with one Write each. A record is live only if KeyDir
 // points at exactly its (FileID, ValueOffset) (DD 2.5.2); tombstones and
-// older versions are dropped. ctx is checked before every record.
-func copyLive(ctx context.Context, job Job, out *storage.CompactOutput) (Result, []index.Swap, error) {
+// older versions are dropped. ctx is checked before every record. Every
+// copy gets a hint entry, in file order (DD 2.2.2).
+func copyLive(ctx context.Context, job Job, out *storage.CompactOutput, hint *storage.HintWriter) (Result, []index.Swap, error) {
 	var (
 		res     Result
 		pending []index.Swap
@@ -159,6 +172,9 @@ func copyLive(ctx context.Context, job Job, out *storage.CompactOutput) (Result,
 			swapItem, err := copyRecord(job.Output, out, rec, cur)
 			if err != nil {
 				return res, nil, err
+			}
+			if err := hint.Add(hintEntry(swapItem)); err != nil {
+				return res, nil, fmt.Errorf("compactor: hint: %w", err)
 			}
 			pending = append(pending, swapItem)
 			res.Copied++
@@ -192,6 +208,18 @@ func copyRecord(output uint32, out *storage.CompactOutput, rec storage.Record, c
 			Timestamp:   rec.Timestamp,
 		},
 	}, nil
+}
+
+// hintEntry describes the copy a swap points at: the hint and the swap
+// carry the same entry, so a KeyDir built from the hint equals the one the
+// swap builds (DD 3.4, property 7).
+func hintEntry(s index.Swap) storage.HintEntry {
+	return storage.HintEntry{
+		Key:         s.Key,
+		Timestamp:   s.Entry.Timestamp,
+		ValueSize:   s.Entry.ValueSize,
+		ValueOffset: s.Entry.ValueOffset,
+	}
 }
 
 // swap points every copied key at the output, at most index.MaxBatch keys

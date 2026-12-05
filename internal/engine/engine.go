@@ -54,6 +54,9 @@ type Engine struct {
 	// compactions counts running merges so Close can wait for them. Add
 	// happens under mu while closed is false, so never after Close's Wait.
 	compactions sync.WaitGroup
+	// completedCompactions counts merges that returned success, manual or
+	// automatic (Stats.Compactions).
+	completedCompactions atomic.Uint64
 
 	// queueMu guards the commit queue (ARCHITECTURE §5.1). A leaf: held
 	// only to push or pop, never while taking another lock.

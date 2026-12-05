@@ -18,6 +18,12 @@ const (
 	KindCompact
 	// KindCompactTmp is an unfinished compaction output; recovery deletes it.
 	KindCompactTmp
+	// KindHint is the hint file of compact_<id>.data, compact_<id>.hint
+	// (DD 2.2.2). It holds no records and is never a source of data.
+	KindHint
+	// KindHintTmp is an unfinished hint, compact_<id>.hint.tmp; recovery
+	// deletes it.
+	KindHintTmp
 )
 
 // idDigits is the zero-padded ID width: enough for any uint32.
@@ -30,11 +36,15 @@ type fileNamePattern struct {
 
 // fileNamePatterns is a function, not a var, to avoid mutable package state
 // (ARCHITECTURE §2, hard rule 4).
-func fileNamePatterns() [3]fileNamePattern {
+// KindHintTmp comes before KindCompactTmp: both end in ".tmp", and a hint
+// tmp would otherwise parse as a compact tmp with a malformed ID.
+func fileNamePatterns() [5]fileNamePattern {
 	return [...]fileNamePattern{
 		{KindSegment, "seg_", ".data"},
 		{KindCompact, "compact_", ".data"},
+		{KindHintTmp, "compact_", ".hint.tmp"},
 		{KindCompactTmp, "compact_", ".tmp"},
+		{KindHint, "compact_", ".hint"},
 	}
 }
 
@@ -47,6 +57,10 @@ func (k FileKind) String() string {
 		return "compact"
 	case KindCompactTmp:
 		return "compact-tmp"
+	case KindHint:
+		return "hint"
+	case KindHintTmp:
+		return "hint-tmp"
 	}
 	return "FileKind(" + strconv.Itoa(int(k)) + ")"
 }
@@ -80,6 +94,12 @@ func CompactName(id uint32) string { return FileName{KindCompact, id}.String() }
 
 // CompactTmpName returns compact_<id>.tmp.
 func CompactTmpName(id uint32) string { return FileName{KindCompactTmp, id}.String() }
+
+// HintName returns compact_<id>.hint.
+func HintName(id uint32) string { return FileName{KindHint, id}.String() }
+
+// HintTmpName returns compact_<id>.hint.tmp.
+func HintTmpName(id uint32) string { return FileName{KindHintTmp, id}.String() }
 
 // ParseFileName parses a base name from the data directory. A non-data name
 // (e.g. LOCK) gives ok=false, err=nil, and is ignored. A data-file pattern with
