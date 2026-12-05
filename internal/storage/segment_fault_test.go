@@ -27,7 +27,7 @@ func writeSealedFile(tb testing.TB, fsys vfs.FS, dir string, id uint32, frame []
 
 // TestFault_StoreAppend_TornTailNeverVisible: a torn prefix on disk is never
 // exposed by ReadAt, Active or DiskBytes, before or after truncate, even if
-// the truncate fails. ErrNoSpace stays in the chain next to ErrSegmentDamaged.
+// the truncate fails. ErrNoSpace stays in the chain next to ErrStoreDamaged.
 func TestFault_StoreAppend_TornTailNeverVisible(t *testing.T) {
 	t.Parallel()
 	const torn = 7
@@ -74,13 +74,13 @@ func TestFault_StoreAppend_TornTailNeverVisible(t *testing.T) {
 			require.True(t, truncated, "a failed append is truncated away")
 			require.ErrorIs(t, err, vfs.ErrNoSpace, "out-of-space stays in the chain")
 			if tc.truncateErr == nil {
-				assert.NotErrorIs(t, err, ErrSegmentDamaged)
+				assert.NotErrorIs(t, err, ErrStoreDamaged)
 				assert.Equal(t, end, diskSize(t, ffs, segPath(dir, 1)))
 				requireHidden(t)
 				return
 			}
 			require.ErrorIs(t, err, errInjected)
-			require.ErrorIs(t, err, ErrSegmentDamaged)
+			require.ErrorIs(t, err, ErrStoreDamaged)
 			assert.Equal(t, end+torn, diskSize(t, ffs, segPath(dir, 1)), "the torn prefix stays until recovery")
 			requireHidden(t)
 			requireDamaged(t, s, ffs)
@@ -126,7 +126,28 @@ func TestFault_StoreCreateActive_DiscardCloseFails(t *testing.T) {
 	assert.Equal(t, []string{SegmentName(9)}, listDir(t, ffs, dir))
 	_, _, ok := s.Active()
 	assert.False(t, ok)
-	assert.NotErrorIs(t, s.SyncActive(), ErrSegmentDamaged, "a refused create does not damage the store")
+	assert.NotErrorIs(t, s.SyncActive(), ErrStoreDamaged, "a refused create does not damage the store")
+}
+
+// TestFault_StoreCreateActive_DiscardRemoveFails: if install refuses the file
+// and deleting it fails, the caller gets both errors, so it knows a stray
+// empty segment may be left (recovery treats it as an empty file).
+func TestFault_StoreCreateActive_DiscardRemoveFails(t *testing.T) {
+	t.Parallel()
+	s, ffs, dir := newTestStore(t)
+	ffs.OnNext(simfs.OpCreate, func(string) {
+		f, err := ffs.Create(segPath(dir, 9))
+		if assert.NoError(t, err) && assert.NoError(t, f.Close()) {
+			assert.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 9}))
+		}
+		ffs.FailNth(simfs.OpRemove, 1, errInjected)
+	})
+
+	err := s.CreateActive(1)
+	require.ErrorIs(t, err, ErrSegmentOrder)
+	require.ErrorIs(t, err, errInjected, "the failed delete is reported")
+	_, _, ok := s.Active()
+	assert.False(t, ok)
 }
 
 // TestFault_StoreRegister_CloseFailsOnErrorPath: both errors are returned and
@@ -167,7 +188,7 @@ func TestFault_StoreRegister_CloseFailsOnErrorPath(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 			require.ErrorIs(t, err, errInjectedClose, "the failed close is reported, not dropped")
 			_, err = s.ReadAt(3, 0, int64(len(frame)))
-			require.ErrorIs(t, err, ErrSegmentNotFound)
+			require.ErrorIs(t, err, ErrFileNotFound)
 			assert.Equal(t, int64(0), s.DiskBytes()-activeSize(s))
 			if tc.retry {
 				require.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 3}))

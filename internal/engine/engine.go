@@ -130,7 +130,7 @@ func (e *Engine) Put(key, value []byte) error {
 		key:   key,
 		frame: frame,
 		// safe: len(value) is bounded by MaxValueSize, a uint32
-		entry: index.CommandIndex{ValueSize: uint32(len(value)), Timestamp: ts},
+		entry: index.Entry{ValueSize: uint32(len(value)), Timestamp: ts},
 	})
 }
 
@@ -155,7 +155,7 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		}
 		e.opts.afterLookup()
 		value, err := e.readValue(key, entry)
-		if errors.Is(err, storage.ErrSegmentNotFound) {
+		if errors.Is(err, storage.ErrFileNotFound) {
 			// A compaction dropped the file after the lookup: look up again.
 			lastErr = err
 			continue
@@ -168,11 +168,11 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 }
 
 // readValue reads and verifies entry's record with one ReadAt, no KeyDir lock.
-func (e *Engine) readValue(key []byte, entry index.CommandIndex) ([]byte, error) {
+func (e *Engine) readValue(key []byte, entry index.Entry) ([]byte, error) {
 	off := storage.RecordOffset(entry.ValueOffset, len(key))
 	buf, err := e.store.ReadAt(entry.FileID, off, storage.RecordSize(len(key), entry.ValueSize))
 	if err != nil {
-		if errors.Is(err, storage.ErrSegmentNotFound) {
+		if errors.Is(err, storage.ErrFileNotFound) {
 			return nil, err
 		}
 		return nil, translate(fmt.Errorf("engine: get: %w", err))
@@ -253,7 +253,7 @@ func (e *Engine) encode(r storage.Record) ([]byte, error) {
 	return frame, nil
 }
 
-// timestamp returns Unix ns. Informational only (invariant 4), so a pre-1970
+// timestamp returns Unix ns. Informational only (DD 2.1, KeyDir), so a pre-1970
 // wraparound is harmless.
 func (e *Engine) timestamp() uint64 {
 	return uint64(e.opts.Now().UnixNano())

@@ -99,7 +99,7 @@ func (s *Scanner) Next() bool {
 	if err != nil {
 		return s.fail(err)
 	}
-	h, err := DecodeHeader(hdr)
+	h, err := decodeHeader(hdr)
 	if err != nil {
 		return s.fail(err)
 	}

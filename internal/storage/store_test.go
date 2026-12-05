@@ -177,24 +177,30 @@ func TestStore_RollRejectsBadIDs(t *testing.T) {
 	require.NoError(t, s.Roll(9), "gaps between IDs are normal")
 }
 
+// earlierRun leaves what a previous run would: seg 1, seg 2 and compact 3,
+// one record each. It returns the three records in ID order.
+func earlierRun(tb testing.TB, ffs *simfs.SimFS, dir string) (f1, f2, f3 []byte) {
+	tb.Helper()
+	first := NewStore(ffs, dir)
+	require.NoError(tb, first.CreateActive(1))
+	f1, f2 = testFrame(tb, "one", 5), testFrame(tb, "two", 50)
+	appendFrame(tb, first, f1, 1)
+	require.NoError(tb, first.Roll(2))
+	appendFrame(tb, first, f2, 2)
+	require.NoError(tb, first.Close())
+	f3 = testFrame(tb, "three", 0)
+	cf, err := ffs.Create(filepath.Join(dir, CompactName(3)))
+	require.NoError(tb, err)
+	_, err = cf.Write(f3)
+	require.NoError(tb, err)
+	require.NoError(tb, cf.Close())
+	return f1, f2, f3
+}
+
 func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 	t.Parallel()
 	ffs, dir := newSimDir(t)
-
-	// An earlier run left two segments and a compaction output.
-	first := NewStore(ffs, dir)
-	require.NoError(t, first.CreateActive(1))
-	f1, f2 := testFrame(t, "one", 5), testFrame(t, "two", 50)
-	appendFrame(t, first, f1, 1)
-	require.NoError(t, first.Roll(2))
-	appendFrame(t, first, f2, 2)
-	require.NoError(t, first.Close())
-	f3 := testFrame(t, "three", 0)
-	cf, err := ffs.Create(filepath.Join(dir, CompactName(3)))
-	require.NoError(t, err)
-	_, err = cf.Write(f3)
-	require.NoError(t, err)
-	require.NoError(t, cf.Close())
+	f1, f2, f3 := earlierRun(t, ffs, dir)
 
 	s := NewStore(ffs, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -220,12 +226,47 @@ func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 	s.mu.RLock()
 	assert.True(t, s.segs[3].sealed.Load(), "registered files are sealed")
 	s.mu.RUnlock()
+}
 
-	require.ErrorIs(t, s.Register(FileName{Kind: KindCompact, ID: 3}), ErrSegmentOrder, "duplicate ID")
-	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 4}), ErrSegmentOrder, "the active ID")
-	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 7}), ErrSegmentOrder, "above the active segment")
-	require.Error(t, s.Register(FileName{Kind: KindCompactTmp, ID: 0}), "a .tmp file holds no readable records")
-	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 0}), fs.ErrNotExist)
+// TestStore_RegisterRefuses: with seg 1, seg 2 and compact 3 registered and
+// active segment 4, each name below is refused and the file set is unchanged
+// (ARCHITECTURE §3.3; IDs only grow: DD 2.1, Storage item 4).
+func TestStore_RegisterRefuses(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		file    FileName
+		wantErr error // nil: any error will do
+	}{
+		{"duplicate ID", FileName{Kind: KindCompact, ID: 3}, ErrSegmentOrder},
+		{"the active segment's ID", FileName{Kind: KindSegment, ID: 4}, ErrSegmentOrder},
+		{"ID above the active segment", FileName{Kind: KindSegment, ID: 7}, ErrSegmentOrder},
+		{"a .tmp file holds no readable records", FileName{Kind: KindCompactTmp, ID: 0}, nil},
+		{"file missing on disk", FileName{Kind: KindSegment, ID: 0}, fs.ErrNotExist},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ffs, dir := newSimDir(t)
+			earlierRun(t, ffs, dir)
+			s := NewStore(ffs, dir)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			for _, n := range []FileName{{Kind: KindSegment, ID: 1}, {Kind: KindSegment, ID: 2}, {Kind: KindCompact, ID: 3}} {
+				require.NoError(t, s.Register(n))
+			}
+			require.NoError(t, s.CreateActive(4))
+			_, filesBefore := s.FileCounts()
+
+			err := s.Register(tc.file)
+			if tc.wantErr == nil {
+				require.Error(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			_, filesAfter := s.FileCounts()
+			assert.Equal(t, filesBefore, filesAfter, "a refused Register adds no file")
+		})
+	}
 }
 
 func TestStore_ReadAtRejectsBadRanges(t *testing.T) {
@@ -242,7 +283,7 @@ func TestStore_ReadAtRejectsBadRanges(t *testing.T) {
 		off, n int64
 		want   []error
 	}{
-		{"unknown file", 7, 0, size, []error{ErrSegmentNotFound}},
+		{"unknown file", 7, 0, size, []error{ErrFileNotFound}},
 		{"zero length", 1, 0, 0, []error{ErrCorrupt}},
 		{"negative length", 1, 0, -1, []error{ErrCorrupt}},
 		{"one byte longer than the file", 1, 0, size + 1, []error{ErrCorrupt, io.ErrUnexpectedEOF}},
@@ -295,7 +336,7 @@ func TestStore_DropClosesDeletesAndSyncsDir(t *testing.T) {
 
 	for _, id := range []uint32{1, 2} {
 		_, err := s.ReadAt(id, 0, int64(len(frames[id-1])))
-		require.ErrorIs(t, err, ErrSegmentNotFound, "file %d", id)
+		require.ErrorIs(t, err, ErrFileNotFound, "file %d", id)
 	}
 	got, err := s.ReadAt(3, 0, int64(len(frames[2])))
 	require.NoError(t, err)
@@ -309,7 +350,7 @@ func TestStore_DropChecksEveryIDFirst(t *testing.T) {
 	s, ffs, dir, frames := buildSealed(t, 2)
 	mark := len(ffs.Log())
 
-	require.ErrorIs(t, s.Drop([]uint32{1, 99}), ErrSegmentNotFound)
+	require.ErrorIs(t, s.Drop([]uint32{1, 99}), ErrFileNotFound)
 	require.ErrorIs(t, s.Drop([]uint32{1, 3}), ErrSegmentOrder, "3 is the active segment")
 	require.NoError(t, s.Drop(nil))
 	assert.Empty(t, opsSince(ffs, mark), "nothing was closed, removed or synced")

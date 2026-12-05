@@ -110,7 +110,7 @@ type storedFrame struct {
 }
 
 // TestStore_ConcurrentReadAppendDrop: readers race a dropper and a writer.
-// Every read returns the written bytes or ErrSegmentNotFound, never a read on
+// Every read returns the written bytes or ErrFileNotFound, never a read on
 // a closed file (ARCHITECTURE §6). Runs on OSFS so a closed fd would show.
 func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 	t.Parallel()
@@ -196,7 +196,7 @@ func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 				x := sealed[r.IntN(len(sealed))]
 				got, err := s.ReadAt(x.id, x.off, int64(len(x.frame)))
 				if err != nil {
-					if !assert.ErrorIs(t, err, ErrSegmentNotFound) {
+					if !assert.ErrorIs(t, err, ErrFileNotFound) {
 						return
 					}
 					misses.Add(1)
@@ -216,7 +216,7 @@ func TestStore_ConcurrentReadAppendDrop(t *testing.T) {
 	// Final: sealed files gone, appends readable, accounting matches disk.
 	for _, x := range sealed {
 		_, err := s.ReadAt(x.id, x.off, int64(len(x.frame)))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 	}
 	var end int64
 	for _, a := range active {

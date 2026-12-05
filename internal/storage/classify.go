@@ -84,7 +84,7 @@ type classifier struct {
 // validAt reports whether a whole valid record starts at p. win holds the
 // file bytes from p on, at least HeaderSize of them.
 func (c *classifier) validAt(p int64, win []byte) (bool, error) {
-	h, err := DecodeHeader(win[:HeaderSize])
+	h, err := decodeHeader(win[:HeaderSize])
 	if err != nil {
 		return false, nil
 	}

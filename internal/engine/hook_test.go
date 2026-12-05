@@ -180,7 +180,7 @@ func TestHook_AfterLookupThreeMissesIsCorrupt(t *testing.T) {
 
 	_, err := e.Get([]byte("k"))
 	require.ErrorIs(t, err, ErrCorrupt)
-	require.ErrorIs(t, err, storage.ErrSegmentNotFound, "the cause stays in the chain")
+	require.ErrorIs(t, err, storage.ErrFileNotFound, "the cause stays in the chain")
 	assert.Equal(t, int32(maxGetAttempts), calls.Load())
 }
 

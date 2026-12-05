@@ -212,7 +212,12 @@ func TestSync_IntervalBoundsPowerLoss(t *testing.T) {
 	h.check(t, reopen(t, fsys, fsys, testDir, opts))
 }
 
-func TestSync_AlwaysOnOSFS(t *testing.T) {
+// TestSync_AlwaysWorksWithRealFsyncOnOSFS checks only that sync=always runs
+// on the real disk: every per-batch fsync on a real file succeeds and a
+// reopen returns the history. It cannot tell whether each batch was fsynced
+// (Close syncs anyway); TestSync_AlwaysSyncsBeforeReturning checks that on
+// SimFS.
+func TestSync_AlwaysWorksWithRealFsyncOnOSFS(t *testing.T) {
 	fsys := vfs.OSFS{}
 	dir := filepath.Join(t.TempDir(), "data")
 	opts := testOptions(limits{})

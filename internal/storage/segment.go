@@ -11,7 +11,7 @@ import (
 )
 
 // segment is one open data file (regular segment or compaction output).
-// Append-only (invariant 4), one Write per record, no userspace buffer, so a
+// Append-only (DD 2.1, Storage item 2), one Write per record, no userspace buffer, so a
 // record is readable as soon as append returns.
 type segment struct {
 	name FileName
@@ -58,7 +58,7 @@ func openSegment(fsys vfs.FS, dir string, name FileName) (*segment, error) {
 
 // append writes frame with one Write and returns its offset. Caller serializes.
 // A failed or short write is truncated away; if the truncate fails too, the
-// error also wraps ErrSegmentDamaged (invariant 8).
+// error also wraps ErrStoreDamaged (DD 2.3.1.7).
 func (s *segment) append(frame []byte) (int64, error) {
 	if s.sealed.Load() {
 		return 0, fmt.Errorf("storage: append to sealed %s", s.path)
@@ -75,7 +75,7 @@ func (s *segment) append(frame []byte) (int64, error) {
 	}
 	werr := fmt.Errorf("storage: append %d bytes to %s at %d (wrote %d): %w", len(frame), s.path, off, n, err)
 	if terr := s.f.Truncate(off); terr != nil {
-		return 0, errors.Join(werr, fmt.Errorf("%w: truncate %s to %d: %w", ErrSegmentDamaged, s.path, off, terr))
+		return 0, errors.Join(werr, fmt.Errorf("%w: truncate %s to %d: %w", ErrStoreDamaged, s.path, off, terr))
 	}
 	return 0, werr
 }

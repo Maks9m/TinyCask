@@ -43,3 +43,62 @@ jobs:
         with:
           # Keep in step with the locally installed major/minor (golangci-lint --version).
           version: v2.15.0
+
+  # The randomized tests again with a seed that changes every day
+  # (ARCHITECTURE §13, DD 3.4). The seed is printed; re-run a failure locally
+  # with the same -seed / -rapid.seed. rapid also prints a fail file path.
+  seeded:
+    name: seeded tests (date-based seed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Pick seed
+        run: |
+          seed="$(date -u +%Y%m%d)"
+          echo "SEED=$seed" >> "$GITHUB_ENV"
+          echo "seed=$seed (re-run with -seed=$seed, and -rapid.seed=$seed for rapid properties)"
+      - name: Seeded tests (index, simfs)
+        run: go test -race -count=1 ./internal/index/ ./internal/vfs/simfs/ -args -seed="$SEED"
+      - name: Seeded tests and rapid properties (storage, engine)
+        run: >-
+          go test -race -count=1 ./internal/storage/ ./internal/engine/
+          -args -seed="$SEED" -rapid.seed="$SEED" -rapid.checks=1000
+      - name: Upload rapid fail files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapid-failures
+          path: internal/**/testdata/rapid/
+
+  fuzz:
+    name: fuzz (30 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Fuzz every target
+        run: make fuzz FUZZTIME=30s
+      - name: Upload new failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: internal/**/testdata/fuzz/
+
+  mutate:
+    name: mutation testing (gremlins)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install gremlins
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
+      - name: Mutate
+        run: make mutate MUTATE_WORKERS=4

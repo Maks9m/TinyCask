@@ -46,8 +46,9 @@ linters:
 
     depguard:
       rules:
-        # Invariant 1: all disk I/O goes through vfs.FS. Only internal/vfs/osfs*.go
-        # may touch os / syscall; these packages must never import them.
+        # ARCHITECTURE §2, rule R-IO: all disk I/O goes through vfs.FS. Only
+        # internal/vfs/osfs*.go may touch os / syscall; these packages must
+        # never import them.
         no-direct-io:
           files:
             - "**/internal/index/**"
@@ -57,13 +58,13 @@ linters:
             - "**/internal/server/**"
           deny:
             - pkg: "os"
-              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, invariant 1)"
+              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, R-IO)"
             - pkg: "syscall"
-              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, invariant 1)"
+              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, R-IO)"
             - pkg: "golang.org/x/sys"
-              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, invariant 1)"
+              desc: "disk I/O must go through vfs.FS (ARCHITECTURE §2, R-IO)"
             - pkg: "io/ioutil"
-              desc: "deprecated, and disk I/O must go through vfs.FS (invariant 1)"
+              desc: "deprecated, and disk I/O must go through vfs.FS (ARCHITECTURE §2, R-IO)"
         # Inside the vfs tree only the OSFS files may talk to the OS directly.
         vfs-only-osfs:
           files:
@@ -72,21 +73,24 @@ linters:
             - "!$test"
           deny:
             - pkg: "os"
-              desc: "only internal/vfs/osfs*.go may use os (invariant 1)"
+              desc: "only internal/vfs/osfs*.go may use os (ARCHITECTURE §2, R-IO)"
             - pkg: "syscall"
-              desc: "only internal/vfs/osfs*.go may use syscall (invariant 1)"
+              desc: "only internal/vfs/osfs*.go may use syscall (ARCHITECTURE §2, R-IO)"
             - pkg: "golang.org/x/sys"
-              desc: "only internal/vfs/osfs*.go may use golang.org/x/sys (invariant 1)"
+              desc: "only internal/vfs/osfs*.go may use golang.org/x/sys (ARCHITECTURE §2, R-IO)"
             - pkg: "io/ioutil"
-              desc: "deprecated; use io and os in internal/vfs/osfs*.go (invariant 1)"
-        # simfs is a test double: production code must not depend on it.
-        simfs-tests-only:
+              desc: "deprecated; use io and os in internal/vfs/osfs*.go (ARCHITECTURE §2, R-IO)"
+        # ARCHITECTURE §2, rule R-SIM: simfs and vfstest are test doubles;
+        # production code must not depend on them.
+        test-doubles-tests-only:
           files:
             - "$all"
             - "!$test"
           deny:
             - pkg: "github.com/Maks9m/TinyCask/internal/vfs/simfs"
-              desc: "simfs may be imported only from _test.go files (ARCHITECTURE §2)"
+              desc: "simfs may be imported only from _test.go files (ARCHITECTURE §2, R-SIM)"
+            - pkg: "github.com/Maks9m/TinyCask/internal/vfs/vfstest"
+              desc: "vfstest may be imported only from _test.go files (ARCHITECTURE §2, R-SIM)"
 
 formatters:
   enable:

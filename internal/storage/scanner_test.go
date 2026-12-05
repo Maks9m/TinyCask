@@ -140,6 +140,15 @@ func TestScanner_Corruption(t *testing.T) {
 	third, err := Encode(samplePut)
 	require.NoError(t, err)
 
+	// Lengths that only fail because the tail is shorter than they claim:
+	// each tail ends right after its header (plus a 1-byte key at most), so
+	// any declared payload above that is past the end of the file. No limit
+	// is involved (DD 2.2.1).
+	const (
+		keyPastEOF   = 17 // tail holds 0 key bytes
+		valuePastEOF = 40 // tail holds the 1-byte key and no value bytes
+	)
+
 	cases := []struct {
 		name string
 		tail []byte
@@ -151,13 +160,13 @@ func TestScanner_Corruption(t *testing.T) {
 		{"header only", third[:HeaderSize], violShortPayload},
 		// No size limit applies on read (DD 2.2.1): a huge length is caught
 		// because the file is too short to hold it.
-		{"key length past end of file", rawFrame(byte(TypePut), testMaxKeySize+1, 0, nil, true), violShortPayload},
+		{"key length past end of file", rawFrame(byte(TypePut), keyPastEOF, 0, nil, true), violShortPayload},
 		{"4 GiB value length", rawFrame(byte(TypePut), 1, math.MaxUint32, []byte("k"), true), violShortPayload},
 		{"empty key", rawFrame(byte(TypePut), 0, 0, nil, true), violEmptyKey},
 		{"unknown type", rawFrame(9, 1, 0, []byte("k"), true), violUnknownType},
 		{"zero type", rawFrame(0, 1, 0, []byte("k"), true), violUnknownType},
 		{"tombstone with value", rawFrame(byte(TypeDelete), 1, 1, []byte("kv"), true), violTombstoneValue},
-		{"length points past end of file", rawFrame(byte(TypePut), 1, 40, []byte("k"), true), violShortPayload},
+		{"length points past end of file", rawFrame(byte(TypePut), 1, valuePastEOF, []byte("k"), true), violShortPayload},
 		{"zeroed tail", make([]byte, HeaderSize), violUnknownType},
 	}
 	for _, tc := range cases {

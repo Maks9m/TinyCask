@@ -125,6 +125,6 @@ func errorMap() []errorMapping {
 		{storage.ErrCorrupt, ErrCorrupt},
 		{storage.ErrBadFileName, ErrCorrupt},
 		// Only after Get's last retry; the retry loop sees it untranslated.
-		{storage.ErrSegmentNotFound, ErrCorrupt},
+		{storage.ErrFileNotFound, ErrCorrupt},
 	}
 }

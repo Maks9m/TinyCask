@@ -14,15 +14,15 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
-// requireDamaged checks every write fails with ErrSegmentDamaged and touches
-// no file (invariant 8).
+// requireDamaged checks every write fails with ErrStoreDamaged and touches
+// no file (DD 2.3.1.7, DD 2.7.3).
 func requireDamaged(tb testing.TB, s *Store, ffs *simfs.SimFS) {
 	tb.Helper()
 	mark := len(ffs.Log())
 	_, _, err := s.Append(testFrame(tb, "late", 1))
-	require.ErrorIs(tb, err, ErrSegmentDamaged)
-	require.ErrorIs(tb, s.SyncActive(), ErrSegmentDamaged)
-	require.ErrorIs(tb, s.Roll(1000), ErrSegmentDamaged)
+	require.ErrorIs(tb, err, ErrStoreDamaged)
+	require.ErrorIs(tb, s.SyncActive(), ErrStoreDamaged)
+	require.ErrorIs(tb, s.Roll(1000), ErrStoreDamaged)
 	assert.Empty(tb, opsSince(ffs, mark), "a damaged store neither writes nor retries an fsync")
 }
 
@@ -59,7 +59,7 @@ func TestFault_StoreAppend_FailedWriteIsTruncatedAway(t *testing.T) {
 			mark := len(ffs.Log())
 			_, _, err := s.Append(testFrame(t, "lost", 30))
 			require.ErrorIs(t, err, tc.wantErr)
-			assert.NotErrorIs(t, err, ErrSegmentDamaged)
+			assert.NotErrorIs(t, err, ErrStoreDamaged)
 			wantOps := []string{"truncate " + SegmentName(1)}
 			if tc.partial > 0 { // the log records a write only if bytes landed
 				wantOps = append([]string{"write " + SegmentName(1)}, wantOps...)
@@ -89,7 +89,7 @@ func TestFault_StoreAppend_FailedTruncateDamagesStore(t *testing.T) {
 	ffs.FailNth(simfs.OpTruncate, 1, errInjected)
 	_, _, err := s.Append(testFrame(t, "torn", 30))
 	require.ErrorIs(t, err, errInjected)
-	require.ErrorIs(t, err, ErrSegmentDamaged)
+	require.ErrorIs(t, err, ErrStoreDamaged)
 
 	requireDamaged(t, s, ffs)
 	assert.Equal(t, []string{SegmentName(1)}, listDir(t, ffs, dir))
@@ -112,7 +112,7 @@ func TestFault_StoreSyncActive_FailedSyncDamagesStore(t *testing.T) {
 	ffs.FailNth(simfs.OpSync, 1, errInjected)
 	err := s.SyncActive()
 	require.ErrorIs(t, err, errInjected)
-	require.ErrorIs(t, err, ErrSegmentDamaged)
+	require.ErrorIs(t, err, ErrStoreDamaged)
 
 	requireDamaged(t, s, ffs)
 	requireReadable(t, s, 1, 0, good)
@@ -154,7 +154,7 @@ func TestFault_StoreRoll(t *testing.T) {
 
 		err := s.Roll(2)
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		id, _, _ := s.Active()
 		assert.Equal(t, uint32(1), id)
 		assert.Equal(t, []string{SegmentName(1)}, listDir(t, ffs, dir), "no next segment after a failed seal")
@@ -203,7 +203,7 @@ func TestFault_StoreRoll(t *testing.T) {
 
 		err := s.Roll(0) // the caller's next ID wrapped; Roll checks the active ID first
 		require.ErrorIs(t, err, ErrIDsExhausted)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		assert.False(t, s.Writable())
 		assert.Equal(t, []string{SegmentName(math.MaxUint32)}, listDir(t, ffs, dir))
 		requireReadable(t, s, math.MaxUint32, 0, frame)
@@ -218,7 +218,7 @@ func TestFault_StoreRoll(t *testing.T) {
 
 		err := s.Roll(2)
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		id, _, _ := s.Active()
 		assert.Equal(t, uint32(2), id, "the new segment is installed so Close releases it")
 		requireDamaged(t, s, ffs)
@@ -244,7 +244,7 @@ func TestFault_StoreCreateActive(t *testing.T) {
 		ffs.FailNth(simfs.OpSyncDir, 1, errInjected)
 		err := s.CreateActive(1)
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		requireDamaged(t, s, ffs)
 	})
 
@@ -281,7 +281,7 @@ func TestFault_StoreRegister(t *testing.T) {
 		ffs.FailNth(simfs.OpOpen, 1, errInjected)
 		require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 3}), errInjected)
 		_, err := s.ReadAt(3, 0, int64(len(frame)))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 	})
 
 	t.Run("size fails", func(t *testing.T) {
@@ -292,7 +292,7 @@ func TestFault_StoreRegister(t *testing.T) {
 		require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 3}), errInjected)
 		assert.Contains(t, opsSince(ffs, mark), "close "+SegmentName(3), "the handle is released")
 		_, err := s.ReadAt(3, 0, int64(len(frame)))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 		require.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 3}))
 		requireReadable(t, s, 3, 0, frame)
 	})
@@ -307,10 +307,10 @@ func TestFault_StoreRegister(t *testing.T) {
 		mark := len(ffs.Log())
 		err := s.Register(FileName{Kind: KindSegment, ID: 3})
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		assert.Contains(t, opsSince(ffs, mark), "close "+SegmentName(3), "the handle is released")
 		_, err = s.ReadAt(3, 0, int64(len(frame)))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 		requireDamaged(t, s, ffs)
 	})
 
@@ -322,7 +322,7 @@ func TestFault_StoreRegister(t *testing.T) {
 		require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 3}), ErrSegmentOrder)
 		assert.Contains(t, opsSince(ffs, mark), "close "+SegmentName(3))
 		_, err := s.ReadAt(3, 0, int64(len(frame)))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 	})
 }
 
@@ -340,7 +340,7 @@ func TestFault_StoreDrop(t *testing.T) {
 		assert.Equal(t, "syncdir "+filepath.Base(dir), ops[len(ops)-1], "the directory is synced anyway")
 		for _, id := range []uint32{1, 2} {
 			_, err := s.ReadAt(id, 0, int64(len(frames[id-1])))
-			require.ErrorIs(t, err, ErrSegmentNotFound, "file %d left the set", id)
+			require.ErrorIs(t, err, ErrFileNotFound, "file %d left the set", id)
 		}
 		assert.Equal(t, []string{SegmentName(1), SegmentName(3)}, listDir(t, ffs, dir), "the other file is removed")
 		appendFrame(t, s, testFrame(t, "ok", 1), 3)
@@ -352,7 +352,7 @@ func TestFault_StoreDrop(t *testing.T) {
 		ffs.FailNth(simfs.OpClose, 1, errInjected)
 		require.ErrorIs(t, s.Drop([]uint32{1}), errInjected)
 		_, err := s.ReadAt(1, 0, int64(len(frames[0])))
-		require.ErrorIs(t, err, ErrSegmentNotFound)
+		require.ErrorIs(t, err, ErrFileNotFound)
 		assert.Equal(t, []string{SegmentName(2)}, listDir(t, ffs, dir), "the file is still deleted")
 	})
 
@@ -362,7 +362,7 @@ func TestFault_StoreDrop(t *testing.T) {
 		ffs.FailNth(simfs.OpSyncDir, 1, errInjected)
 		err := s.Drop([]uint32{1})
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		requireDamaged(t, s, ffs)
 	})
 }
@@ -377,7 +377,7 @@ func TestFault_StoreClose(t *testing.T) {
 		mark := len(ffs.Log())
 		err := s.Close()
 		require.ErrorIs(t, err, errInjected)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.ErrorIs(t, err, ErrStoreDamaged)
 		ops := opsSince(ffs, mark)
 		assert.True(t, slices.Contains(ops, "close "+SegmentName(1)) && slices.Contains(ops, "close "+SegmentName(2)),
 			"every file is closed anyway: %v", ops)

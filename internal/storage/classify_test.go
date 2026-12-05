@@ -86,6 +86,46 @@ func TestClassifyStop_SearchRule(t *testing.T) {
 	}
 }
 
+// TestClassifyStop_FindsRecordAtWindowEdge (DD 2.4.4): the only valid record
+// after the stop starts at the last offset of the first window and is longer
+// than the window, so the verdict needs both the window's last position and
+// the streamed CRC. Bytes after the record must not enter its CRC.
+func TestClassifyStop_FindsRecordAtWindowEdge(t *testing.T) {
+	t.Parallel()
+	for _, chunk := range []int{HeaderSize, 64, 100} {
+		// A window starts at stop+1 and its last header offset is chunk
+		// bytes later (chunk >= HeaderSize), so the record goes at chunk+1.
+		frame, err := Encode(Record{Timestamp: 1, Type: TypePut, Key: []byte("k"), Value: bytes.Repeat([]byte("v"), 3*chunk)})
+		require.NoError(t, err)
+		file := append(make([]byte, chunk+1), frame...) // zeros hold no valid record
+		file = append(file, make([]byte, 2*chunk)...)   // trailing bytes past the record
+
+		got, err := classifyStop(bytes.NewReader(file), 0, int64(len(file)), chunk)
+		require.NoError(t, err)
+		assert.Equal(t, Damaged, got, "chunk %d", chunk)
+	}
+}
+
+// TestClassifyStop_HeaderClaimingBytesPastEOFIsTorn (DD 2.2.1, DD 2.4.4): a
+// header that passes the structure rules but claims more bytes than the file
+// has is not a valid record, so it cannot make a stop Damaged.
+func TestClassifyStop_HeaderClaimingBytesPastEOFIsTorn(t *testing.T) {
+	t.Parallel()
+	// The header sits 100 bytes in and claims 10 value bytes more than the 3
+	// that follow: past the end of the file, but by less than its offset, so
+	// the check must compare against the bytes left after it, not the size.
+	const (
+		prefix       = 100
+		claimedValue = 3 + 10
+	)
+	file := append(make([]byte, prefix), rawFrame(byte(TypePut), 1, claimedValue, []byte("kabc"), true)...)
+	for _, chunk := range classifyChunks {
+		got, err := classifyStop(bytes.NewReader(file), 0, int64(len(file)), chunk)
+		require.NoError(t, err)
+		assert.Equal(t, TornTail, got, "chunk %d", chunk)
+	}
+}
+
 func TestClassifyStop_NothingAfterTheStopIsTorn(t *testing.T) {
 	t.Parallel()
 	file, _ := fourRecords(t)

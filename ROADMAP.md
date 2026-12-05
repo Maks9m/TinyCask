@@ -167,7 +167,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=20 -run 'Commit|Group|Hook|SameKey|Translate|ReadOnly|Close' ./internal/storage/ ./internal/index/ ./internal/engine/`
 
 ## G4 — Names, references, tooling, first properties (2.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `refactor/names-and-tooling`
 - **Goal:** The code speaks the glossary, every comment cites a real clause, and mutation testing, fuzzing and property-based tests run in the workflow.
 - **Read first:** ARCHITECTURE §3.4, §13; DD 3.4, 3.5.

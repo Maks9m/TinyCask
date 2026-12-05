@@ -13,7 +13,7 @@ import (
 )
 
 // Store is the set of open data files in one directory, keyed by file ID: at
-// most one active segment (takes appends) plus read-only sealed files.
+// most one active segment (takes appends) plus sealed files that are only read.
 //
 // Concurrency (ARCHITECTURE §6):
 //   - Append, CreateActive, Roll: one at a time (the engine's writer lock).
@@ -25,7 +25,7 @@ import (
 //
 // After a failed truncate, a failed fsync of a file or the directory, or
 // running out of IDs, the Store is damaged: it refuses writes for good with
-// ErrSegmentDamaged (DD 2.3.1.7, DD 2.7.3); reads still work. Writable is the
+// ErrStoreDamaged (DD 2.3.1.7, DD 2.7.3); reads still work. Writable is the
 // one place that state is read (ARCHITECTURE §6, "Read-only has one owner").
 type Store struct {
 	fsys vfs.FS
@@ -128,7 +128,7 @@ func (s *Store) Append(frame []byte) (fileID uint32, offset int64, err error) {
 	}
 	off, err := seg.append(frame)
 	if err != nil {
-		if errors.Is(err, ErrSegmentDamaged) {
+		if errors.Is(err, ErrStoreDamaged) {
 			s.damaged.Store(true)
 		}
 		return 0, 0, err
@@ -138,7 +138,7 @@ func (s *Store) Append(frame []byte) (fileID uint32, offset int64, err error) {
 
 // ReadAt reads exactly n bytes at offset from fileID in one positional read;
 // completed appends are visible at once. Unknown or dropped file:
-// ErrSegmentNotFound. A range outside the file is ErrCorrupt, rejected before
+// ErrFileNotFound. A range outside the file is ErrCorrupt, rejected before
 // allocating; no size limit applies (DD 2.2.1).
 //
 // Safe concurrently with Close: Close detaches the set under Store.mu before
@@ -155,7 +155,7 @@ func (s *Store) ReadAt(fileID uint32, offset, n int64) ([]byte, error) {
 	}
 	seg, ok := s.segs[fileID]
 	if !ok {
-		return nil, fmt.Errorf("%w: file %d", ErrSegmentNotFound, fileID)
+		return nil, fmt.Errorf("%w: file %d", ErrFileNotFound, fileID)
 	}
 	return seg.readAt(offset, n)
 }
@@ -187,7 +187,7 @@ func (s *Store) Roll(nextID uint32) error {
 	}
 	if cur.name.ID == math.MaxUint32 {
 		s.damaged.Store(true)
-		return fmt.Errorf("%w: %w: no ID above active segment %d", ErrSegmentDamaged, ErrIDsExhausted, cur.name.ID)
+		return fmt.Errorf("%w: %w: no ID above active segment %d", ErrStoreDamaged, ErrIDsExhausted, cur.name.ID)
 	}
 	if err = s.checkAdd(nextID, addRoll, cur); err != nil {
 		return err
@@ -204,7 +204,7 @@ func (s *Store) Roll(nextID uint32) error {
 	if err = s.install(next, addRoll, cur); err != nil {
 		// cur is sealed but still active: no segment takes appends any more.
 		s.damaged.Store(true)
-		return errors.Join(fmt.Errorf("%w: roll: %w", ErrSegmentDamaged, err), s.discard(next))
+		return errors.Join(fmt.Errorf("%w: roll: %w", ErrStoreDamaged, err), s.discard(next))
 	}
 	return s.syncDir()
 }
@@ -219,7 +219,7 @@ func (s *Store) Roll(nextID uint32) error {
 func (s *Store) seal(seg *segment, between func() error) error {
 	if err := seg.sync(); err != nil {
 		s.damaged.Store(true)
-		return fmt.Errorf("%w: seal: %w", ErrSegmentDamaged, err)
+		return fmt.Errorf("%w: seal: %w", ErrStoreDamaged, err)
 	}
 	if between != nil {
 		if err := between(); err != nil {
@@ -232,7 +232,7 @@ func (s *Store) seal(seg *segment, between func() error) error {
 
 // Drop removes sealed files from the set, then closes, deletes and syncs the
 // dir. Leaving the set before closing means a concurrent ReadAt either
-// finishes or gets ErrSegmentNotFound (ARCHITECTURE §6).
+// finishes or gets ErrFileNotFound (ARCHITECTURE §6).
 //
 // All IDs are checked first; an unknown or active ID changes nothing. After
 // that, close/remove errors are joined; a failed dir sync damages the Store.
@@ -270,7 +270,7 @@ func (s *Store) SyncActive() error {
 			return nil
 		}
 		s.damaged.Store(true)
-		return fmt.Errorf("%w: %w", ErrSegmentDamaged, err)
+		return fmt.Errorf("%w: %w", ErrStoreDamaged, err)
 	}
 	return nil
 }
@@ -354,7 +354,7 @@ func (s *Store) Close() error {
 	if active != nil && !s.damaged.Load() {
 		if err := active.sync(); err != nil {
 			s.damaged.Store(true)
-			errs = append(errs, fmt.Errorf("%w: %w", ErrSegmentDamaged, err))
+			errs = append(errs, fmt.Errorf("%w: %w", ErrStoreDamaged, err))
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(segs)) {
@@ -381,7 +381,7 @@ func (s *Store) writable() error {
 		return ErrStoreClosed
 	}
 	if s.damaged.Load() {
-		return ErrSegmentDamaged
+		return ErrStoreDamaged
 	}
 	return nil
 }
@@ -424,8 +424,9 @@ func (s *Store) install(seg *segment, mode addMode, cur *segment) error {
 	return nil
 }
 
-// checkAddLocked enforces invariant 4: unique IDs, active is highest, sealed
-// below it. s.mu must be held.
+// checkAddLocked enforces the file-ID order of ARCHITECTURE §3.3: unique IDs,
+// active is highest, sealed below it (IDs only grow: DD 2.1, Storage item 4).
+// s.mu must be held.
 func (s *Store) checkAddLocked(id uint32, mode addMode, cur *segment) error {
 	if s.closed {
 		return ErrStoreClosed
@@ -438,6 +439,8 @@ func (s *Store) checkAddLocked(id uint32, mode addMode, cur *segment) error {
 		if mode == addActive && s.active != nil {
 			return fmt.Errorf("%w: active segment %d already exists", ErrSegmentOrder, s.active.name.ID)
 		}
+		// Internal assertion: only overlapping Roll calls could change the
+		// active segment here, and writeMu refuses those (ARCHITECTURE §6).
 		if mode == addRoll && s.active != cur {
 			return fmt.Errorf("%w: active segment changed during roll", ErrSegmentOrder)
 		}
@@ -468,7 +471,7 @@ func (s *Store) discard(seg *segment) error {
 func (s *Store) syncDir() error {
 	if err := s.fsys.SyncDir(s.dir); err != nil {
 		s.damaged.Store(true)
-		return fmt.Errorf("%w: sync directory %s: %w", ErrSegmentDamaged, s.dir, err)
+		return fmt.Errorf("%w: sync directory %s: %w", ErrStoreDamaged, s.dir, err)
 	}
 	return nil
 }
@@ -484,7 +487,7 @@ func (s *Store) detach(ids []uint32) ([]*segment, error) {
 	for _, id := range ids {
 		seg, ok := s.segs[id]
 		if !ok {
-			return nil, fmt.Errorf("%w: drop file %d", ErrSegmentNotFound, id)
+			return nil, fmt.Errorf("%w: drop file %d", ErrFileNotFound, id)
 		}
 		if seg == s.active {
 			return nil, fmt.Errorf("%w: cannot drop active segment %d", ErrSegmentOrder, id)

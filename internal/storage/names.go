@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// FileKind is the type of a data-directory file (ARCHITECTURE §3.2).
+// FileKind is the type of a data-directory file (ARCHITECTURE §3.3).
 type FileKind uint8
 
 const (
