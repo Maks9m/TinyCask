@@ -343,7 +343,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Interval|Window|Incremental|Hint|Recover|Compact|Property' ./internal/storage/ ./internal/index/ ./internal/compactor/ ./internal/engine/ && go test -run '^$' -fuzz FuzzDecodeHint -fuzztime 30s ./internal/storage/ && cloc --quiet --include-lang=Go --fullpath --not-match-f='(_test\.go|/doc\.go|internal/engine/(options|errors)\.go)$' internal/storage internal/index internal/engine internal/compactor`
 
 ## G7 — RESP server and the `tinycask` binary (3.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/resp-server`
 - **Goal:** A runnable server speaking the DD's RESP2 subset, compatible with `redis-cli` and `redis-benchmark`. Replaces T3.4–T3.6.
 - **Read first:** DD 2.1, 2.1.1, 2.8; ARCHITECTURE §9, §12.
