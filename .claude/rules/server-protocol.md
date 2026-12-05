@@ -13,7 +13,7 @@ The contract is ARCHITECTURE §9. `redis-cli` and `redis-benchmark` must keep wo
 - Enforce limits **before** reading or allocating: inline line ≤ 64 KiB, ≤ 8 array elements, bulk length ≤ max value size, non-negative lengths, exact `\r\n` terminators.
 - Read bulk payloads with `io.ReadFull` into a buffer sized from the already-validated length.
 - A framing violation is answered with `-ERR protocol <detail>` and the connection is closed. A well-formed but unknown or wrong-arity command is answered with an error and the connection stays open.
-- The parser must never panic and never allocate proportionally to an unvalidated number. `FuzzParseFrame` guards this.
+- The parser must never panic and never allocate proportionally to an unvalidated number. `FuzzParseRequest` guards this.
 - Parser and writer are pure functions over `*bufio.Reader` / `*bufio.Writer`; they know nothing about the engine.
 
 ## Dispatch

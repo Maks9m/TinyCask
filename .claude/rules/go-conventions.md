@@ -9,7 +9,7 @@ paths:
 - Return errors; wrap with `fmt.Errorf("doing x: %w", err)` so the chain keeps the sentinel.
 - Declare sentinels as `var ErrX = errors.New("pkg: x")` at the top of the package's `errors.go`.
 - A function either handles an error or returns it, never both (no log-and-return).
-- Check the error from `Close` and `Sync` on any file that was written. On read-only handles, `defer f.Close()` is fine.
+- Check the error from `Close` and `Sync` on any file that was written. On handles that were only read from, `defer f.Close()` is fine.
 - When two errors occur (for example a write error and then a failed cleanup), return both with `errors.Join`.
 
 ## API shape

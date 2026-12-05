@@ -42,7 +42,7 @@ The `Makefile` is created in ticket T1.1; each target wraps the command shown.
 | Vet | — | `go vet ./...` |
 | Coverage | `make cover` | `go test -race -coverprofile=coverage.out ./... && go tool cover -func=coverage.out` |
 | Fuzz | `make fuzz` | 30 s each: `FuzzDecodeRecord`, `FuzzScanLog`, `FuzzDecodeHint` (`./internal/storage/`), `FuzzParseRequest` (`./internal/server/`) |
-| Mutate | `make mutate` | `gremlins unleash -i --workers 4 --timeout-coefficient 40 -E 'internal/vfs/' -E 'cmd/' .` |
+| Mutate | `make mutate` | `gremlins unleash -i --workers $(MUTATE_WORKERS) --timeout-coefficient 40 -E 'internal/vfs/' -E 'cmd/' .` (`MUTATE_WORKERS` defaults to 1 to keep the laptop cool; CI passes 4) |
 | Bench | `make bench` | `go test -run '^$' -bench . -benchmem ./internal/engine/` |
 | Run | `make run` | `go run ./cmd/tinycask -dir ./data` |
 | Everything | `make check` | build + vet + lint + test |
@@ -61,7 +61,7 @@ A working checklist. Each item names the clause that owns the rule: **DD x.y** i
 1. **All disk I/O goes through `vfs.FS`.** No `os` file calls, `syscall` or `io/ioutil` outside `internal/vfs/osfs*.go`. (§2 R-IO)
 2. **One writer lock covers the append and the matching KeyDir update**, through the single commit path. They are never split across two critical sections. (DD 2.3.1.5, §5.1)
 3. **Lock order: writer → KeyDir → Store.** Never the reverse. Never do I/O while holding `KeyDir.mu`. `queueMu` is a leaf. (DD 2.6, §6)
-4. **Records are immutable and ordered by `(FileID, offset)`.** Nothing is rewritten in place; timestamps never decide ordering. (DD 2.1, DD 2.2.1)
+4. **Records are never changed once written, and are ordered by `(FileID, offset)`.** Nothing is rewritten in place; timestamps never decide ordering. (DD 2.1, DD 2.2.1)
 5. **The record format is v1 and frozen** (21-byte header, little-endian, CRC32-IEEE; structure + CRC only, no size limits). The golden tests must not be regenerated to make a change pass. (DD 2.2.1)
 6. **A `compact_<M>.data` file supersedes every data file with ID < M**, and a compaction always merges all sealed files. A hint is never trusted over its data file. (DD 2.4.2, DD 2.4.6, DD 2.5)
 7. **Sealed ⇒ synced; sync before trust:** fsync a file before marking it sealed (roll and every file registered at `Open`), a compaction output and hint before renaming them, and the directory after create/rename/delete. (DD 2.7.2, §6)

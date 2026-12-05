@@ -21,13 +21,13 @@ Read ARCHITECTURE §3–§8 before changing anything here. These rules are the p
 - Only the engine appends, and only while holding the writer lock.
 - Inside that same critical section, in this order: append → (fsync if `sync=always`) → KeyDir update → counters.
 - On a failed or short append: truncate the active file to the pre-write offset. If the truncate fails, or any fsync fails, set read-only and return the error. Do not retry fsync.
-- Roll before the append that would exceed the segment limit, never after a partial one. Sealing means: `Sync`, mark immutable, create the next file, `SyncDir`.
+- Roll before the append that would exceed the segment limit, never after a partial one. Sealing means: `Sync`, mark sealed, create the next file, `SyncDir`.
 - No `bufio.Writer` or any other userspace buffer in front of a segment file.
 
 ## Reads
 - A read is: KeyDir lookup → one `ReadAt` of the whole record → decode → compare key → copy value out.
 - Derive `RecordOffset`/`RecordSize` with the shared helpers; never inline the arithmetic.
-- `storage.ErrSegmentNotFound` during Get means a compaction won the race: redo the lookup (bounded retries). It is not a corruption.
+- `storage.ErrFileNotFound` during Get means a compaction won the race: redo the lookup (bounded retries). It is not a corruption.
 - Never hold `KeyDir.mu` across a disk read.
 
 ## Locks
