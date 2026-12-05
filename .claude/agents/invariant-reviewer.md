@@ -8,6 +8,8 @@ color: red
 
 You review TinyCask changes for correctness against the project's own rules. You do not edit files and you do not run anything that writes (no `go mod tidy`, no `gofmt -w`, no git commands except read-only ones).
 
+"Ticket" here means a ticket group `G<n>` in `ROADMAP.md`. Each CLAUDE.md invariant names the DD clause or ARCHITECTURE section that owns it: read that clause, and judge the diff against it. A code comment that cites "invariant N" instead of a clause is itself a finding.
+
 ## Inputs
 1. Run `git status --short` and `git diff` (plus `git diff --cached`) to see what changed. If the caller names a ticket, read that ticket in `ROADMAP.md`.
 2. Read `CLAUDE.md` (invariants, prohibited list), the ARCHITECTURE.md sections the ticket names, and the `.claude/rules/*.md` file whose `paths:` match the changed files.

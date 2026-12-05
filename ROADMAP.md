@@ -1,355 +1,347 @@
 # TinyCask Roadmap
 
-Four weeks, one developer, part-time: **15–20 hours per week, about 3 hours a day**. Implementation is done ticket by ticket with Claude Opus 5.5 in Claude Code; the hours below are *your* time (prompting, reviewing the diff, running the verification), not model time.
+One developer, part-time. Implementation is done by Claude Opus 5.5 (high effort) in Claude Code, **one ticket group per session**. The hours below are *your* time (prompting, reviewing the diff, running the verification), not model time.
+
+Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, decisions in `MIDTERM_PLAN.md`). The requirements are `docs/design-doc.md` **v1.2**; the implementation plan is `ARCHITECTURE.md`. Weeks 1–2 are done and kept below as history.
 
 ## How to use this file
 
-1. Pick the next unchecked ticket whose dependencies are done.
-2. Start a fresh Claude Code session and say: **"Implement ticket T2.3 from ROADMAP.md."** Nothing else is needed; `CLAUDE.md` tells Opus to read the ticket and the architecture sections it names.
-3. When Opus reports done, run the ticket's **Verification Command** yourself, skim the diff, then commit (`T2.3: rebuild KeyDir on open`).
-4. Clear the session before the next ticket.
+1. Pick the next unchecked group whose dependencies are done.
+2. Start a fresh Claude Code session and say: **"Implement group G3 from ROADMAP.md."** `CLAUDE.md` tells Opus to read the group and the DD clauses and ARCHITECTURE sections it names.
+3. Opus works through the group's parts in order, runs `make check` as it goes, and closes the group **once**:
+   - `fault-test-writer`, only if the group touches disk code;
+   - then `invariant-reviewer`;
+   - then `dod-verifier`.
 
-Each ticket is sized for one or two focused sessions. If a ticket is still not green after two sessions, stop and split it instead of pushing on.
+   Small fixes between parts do not get their own review chain.
+4. When Opus reports done, run the group's **Verification Command** yourself, skim the diff, then commit (`G3: single commit path with group commit`).
+5. Clear the session before the next group.
+
+**Sizing.** A group is one area of the code, about 600–1,200 changed lines (production + tests), with one Verification Command. That is what one high-effort session handles well without the context degrading.
+
+**When to split.** Each group lists its parts (A, B, C…) in a safe order. If a group is not green after one session, or the session's context is getting heavy, commit the finished parts (the user commits), clear, and start the next session with **"Continue group G3 from part C."**
 
 ## Plan at a glance
 
-| Week | Theme | Tickets | Hours | You can demo |
+| Group | Theme | Replaces | Your hours | Demo at the end |
 | --- | --- | --- | --- | --- |
-| 1 | Foundations | T1.1–T1.6 | 15 | Records appended to a segment file and scanned back, on real disk |
-| 2 | Crash-safe engine | T2.1–T2.5 | 16 | Embedded engine that survives torn writes and a full disk in simulation |
-| 3 | Compaction and server | T3.1–T3.6 | 17.5 | `redis-cli -p 6380 SET a 1`, kill -9, restart, `GET a`; compaction reclaims space |
-| 4 | Proof and polish | T4.1–T4.5 + buffer | 14.5 + 3 | Model-checked crash safety, benchmark report, tagged `v0.1.0` |
+| G1 | Recovery correctness | midterm H1, H2, H3 | 3 | Damage mid-file refuses to open; smaller limits lose nothing |
+| G2 | Simulator crash model, one fault injector | midterm §7 | 2.5 | Crash → restart → power loss loses nothing |
+| G3 | Commit path, group commit, concurrency, errors | midterm D, F, S12/15/16/18 | 3.5 | Same-key races are deterministic tests; `always` shares fsyncs |
+| G4 | Names, references, tooling, first properties | midterm E, §5, §8, §11 | 2.5 | `make mutate` ≥ 90%, fuzzers in CI |
+| G5 | Compactor | T3.1, T3.2 | 3.5 | Space reclaimed; crash at every merge step is safe |
+| G6 | Hint files, auto trigger, core-size checkpoint | T3.3 + extension | 3 | Fast startup from hints; LOC counted |
+| G7 | RESP server and binary | T3.4, T3.5, T3.6 | 3.5 | `redis-cli` and `redis-benchmark` work |
+| G8 | Proof: model and properties, coverage, fuzz | T4.1, T4.4 | 3 | Property 1 with both crash kinds passes 2,000 iterations |
+| G9 | Benchmarks, report, release | T4.2, T4.3, T4.5 | 3 | `BENCHMARKS.md`, README, tag `v0.1.0` |
+| G10 | Pre-final self-review | midterm priority 5 | 2.5 | Own sabotage round and mutation survivors reviewed |
 
-Total: about 63 hours of tickets plus a 3-hour buffer, inside the 60–80 hour budget.
+Total: about 30 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G8 → G9 → G10. G4 can run any time after G3, and G7 any time after G5.
 
-Critical path: T1.1 → T1.2/T1.3 → T1.5 → T1.6 → T2.2 → T2.3 → T2.5 → T3.1 → T3.2 → T3.3 → T3.5 → T3.6 → week 4.
-Off the critical path (do them whenever their dependency is met, for example on a short day): T1.4, T2.1, T2.4, T3.4.
-
-**Before week 1 (10 minutes, by hand):** `brew install golangci-lint`, and confirm `go version` prints 1.27.x.
+**Before G1 (5 minutes, by hand):**
+- `brew install cloc`;
+- `go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0`.
 
 ---
 
-## Week 1 — Foundations (15 h)
+## Completed: weeks 1–2 (history)
 
-Goal: the leaf packages exist, are tested in isolation, and the toolchain is green from the first commit.
+These tickets were done against DD v1.1. Where their criteria differ from DD v1.2 (for example, T2.3's "a torn or corrupt tail in the highest-ID file is truncated"), **DD v1.2 and the groups below win**.
 
-### T1.1 — Repository scaffolding (2 h)
-- [x] Done
-- **Goal:** A buildable, lintable, testable empty project so every later ticket starts from `make check` passing.
-- **Files/Packages Touched:** `go.mod`, `Makefile`, `.golangci.yml`, `.gitignore`, `.github/workflows/ci.yml`, `cmd/tinycask/main.go`, `doc.go` in each package listed in ARCHITECTURE §2.
+- [x] **T1.1** Repository scaffolding: `go.mod`, `Makefile`, `.golangci.yml`, CI, `cmd/tinycask -version`.
+- [x] **T1.2** VFS interfaces, `OSFS`, conformance suite `vfstest`.
+- [x] **T1.3** Record codec v1, golden test, `FuzzDecodeRecord`.
+- [x] **T1.4** KeyDir index with `UpdateIf` and memory benchmark.
+- [x] **T1.5** Segments and the file set (`Store`).
+- [x] **T1.6** Chunked segment scanner.
+- [x] **T2.1** SimFS core.
+- [x] **T2.2** Engine open/put/get/delete/close, stats.
+- [x] **T2.3** Recovery and the invariant checker.
+- [x] **T2.4** SimFS fault injection.
+- [x] **T2.5** Write-failure handling, sync policies, scenarios 1 and 3.
+
+---
+
+## G1 — Recovery correctness (3 h)
+- [ ] Done
+- **Goal:** Recovery decides from the bytes, never loses an acknowledged record and never trusts a file it did not fsync. Fixes midterm bugs H1, H2, H3 and sabotage 13.
+- **Read first:** DD 2.2.1, 2.4, 2.7.2, 2.8.2, 3.3 (scenarios 5–6), 3.4 ("Додатково"); ARCHITECTURE §3.1, §5.4, §6 (sealing), §13 (shared helpers, `reopen()` checks).
+- **Files/Packages Touched:** `internal/storage/` (`record.go`, `errors.go`, `scanner.go`, `segment.go`, `store.go`, new `classify.go`, tests); `internal/engine/` (`recovery.go`, `engine.go`, `options.go`, `errors.go`, `recovery_test.go`, `invariants_test.go`, `helpers_test.go`, `engine_test.go`).
 - **Dependencies:** none.
-- **Acceptance Criteria:**
-  - `go.mod` declares `module github.com/Maks9m/TinyCask` and `go 1.27`.
-  - `Makefile` has exactly the targets in `CLAUDE.md` (build, test, lint, cover, fuzz, bench, run, check); `fuzz` and `bench` may be no-ops until their packages exist.
-  - `.golangci.yml` is valid for the installed golangci-lint major version (check `golangci-lint --version` first) and enables at least: errcheck, govet, staticcheck, unused, ineffassign, errorlint, gocritic, misspell, nolintlint (explanation required), and depguard rules that forbid `os`, `syscall` and `io/ioutil` in `internal/{index,storage,compactor,engine,server}` and forbid `internal/vfs/simfs` in non-test files.
-  - `cmd/tinycask -version` prints a version string and exits 0.
-  - CI runs build, vet, lint and `go test -race ./...` on push and pull request.
-  - The existing `.gitignore` still covers `bin/`, `data/`, `coverage.out`, `*.test`, `.claude/settings.local.json`; extend it only if the scaffolding produces new artefacts.
-- **Verification Command:** `make check && go run ./cmd/tinycask -version`
+- **Parts and Acceptance Criteria:**
+  - **A. Structure-only reading (DD 2.2.1, 2.8.2):**
+    - `Decode`, the scanner and `Store.ReadAt` take no limits and check only the structure rules plus the CRC.
+    - `Encode` checks structure only. `Put` checks `MaxKeySize`/`MaxValueSize`. `Get` and `Delete` reject only an empty key.
+    - `storage.Limits` no longer reaches any reader (remove the type if nothing else needs it).
+    - No allocation exceeds the bytes remaining in the file.
+    - Storage tests that asserted "key/value over limit" on the read side now assert the structural rule that fires instead. Their allocation checks stay. The golden test is unchanged.
+  - **B. Stop classifier (DD 2.4.4):**
+    - `storage.ClassifyStop(f, stopOffset, size)` is a pure function that reads in bounded chunks and returns `TornTail` or `Damaged`.
+    - A table test with exact answers covers: a cut inside the header; a cut inside the value; a zero-filled tail; a garbage tail; a flipped value byte followed by an intact record; a flipped length field followed by an intact record.
+  - **C. Recovery order and fail-stop (DD 2.4):**
+    - Recovery scans and classifies every file before changing anything.
+    - A torn tail is cut only in the last file and only if it is a `seg_` file. Every other early stop fails `Open` with `ErrCorrupt` naming the file and offset, and the directory is byte-identical afterwards.
+    - `TestRecover_CorruptRecordInsideHighestFileDropsTheRest` expected bug H1. Replace it with a test that expects `ErrCorrupt` and cites DD 2.4.4 (scenario 5).
+    - A malformed data-file name fails `Open` with `engine.ErrCorrupt` wrapping `storage.ErrBadFileName` (DD 2.1).
+    - `Open` syncs the parent directory after creating the data directory (DD 2.4.1).
+  - **D. Sealed ⇒ synced (DD 2.4.5, 2.7.2):**
+    - `Store` has one sealing operation, "`Sync`, then mark sealed", used by `Roll` and `Register`. `openSegment` no longer sets the flag.
+    - Every replayed file is fsynced before `Open` returns.
+    - Basic scenario 4: `sync=interval`, `Put`, crash before a tick, restart, `Close`, `Restart(LoseUnsynced)` → the key survives.
+  - **E. Oracles and fixtures (DD 3.4):**
+    - Move the shared fixtures into `helpers_test.go`.
+    - `writeDataFile` takes `sync bool`, and `testOptions` takes the limits.
+    - `damages()` picks cases by violation name and covers every rule a scan can meet, including an empty key and a tombstone with a value.
+    - `checkInvariants` decodes with its own limit-free reader.
+    - `reopen()` additionally checks ARCHITECTURE §13 items 3 (no removed range held a whole valid record) and 4 (synced size equals size; pass the test's `*simfs.SimFS`, no type assertion).
+    - `TestOpen_Defaults` compares against literal DD values (64 MiB, 1 KiB, 1 MiB).
+  - **F. Limits on reopen (scenario 6):**
+    - `TestReopen_LoweredLimits` and `TestReopen_RaisedLimits` go through `reopen()`, with values on both sides of the limit and small records after them.
+    - Nothing acknowledged is lost, and new `Put`s obey the new limits.
+- **Verification Command:** `make check && go test -race -count=20 -run 'Classify|Recover|Reopen|Invariant' ./internal/storage/ ./internal/engine/`
 
-### T1.2 — VFS interfaces and OSFS (2.5 h)
-- [x] Done
-- **Goal:** The file-system abstraction from ARCHITECTURE §11 with a real-disk implementation and a reusable conformance suite.
-- **Files/Packages Touched:** `internal/vfs/` (`vfs.go`, `errors.go`, `osfs.go`, `osfs_unix.go`, `vfstest/suite.go`, tests).
-- **Dependencies:** T1.1.
-- **Acceptance Criteria:**
-  - `FS` and `File` match ARCHITECTURE §11 exactly; sentinels `ErrNoSpace`, `ErrLocked` exist.
-  - `OSFS`: `Create` fails on an existing file; `Write` appends even after `Truncate`; `Rename` replaces atomically; `List` is sorted; `SyncDir` fsyncs the directory; `Lock` is exclusive (a second `Lock` returns `ErrLocked`, and succeeds after the first is closed).
-  - `vfstest.RunFSTests(t, factory)` covers every method including error cases (missing file, duplicate create, read past EOF).
-  - `OSFS` passes the suite under `t.TempDir()`.
-- **Verification Command:** `go test -race -count=1 ./internal/vfs/... && make check`
-
-### T1.3 — Record codec (2.5 h)
-- [x] Done
-- **Goal:** Encode and decode the frozen v1 record format (ARCHITECTURE §3.1) with full validation.
-- **Files/Packages Touched:** `internal/storage/` (`record.go`, `errors.go`, `record_test.go`, `record_fuzz_test.go`, `testdata/`).
-- **Dependencies:** T1.1.
-- **Acceptance Criteria:**
-  - Constants for header size (21), record types, and default limits; helpers `RecordSize` and `RecordOffset` as described in ARCHITECTURE §4.
-  - `Encode` produces one buffer; `Decode` validates in the order header → type → limits → payload length → CRC and returns `ErrCorrupt` (wrapped, with a reason) for each failure.
-  - Table tests: round-trip for PUT, empty-value PUT, DELETE; every single-bit flip in a sample record is detected; empty key, oversized key, oversized value and a tombstone with a non-zero value size are rejected.
-  - A golden test compares an encoded sample against committed bytes in `testdata/`.
-  - `FuzzDecodeRecord` never panics, never allocates more than the limits allow, and re-encodes any successfully decoded record to identical bytes.
-- **Verification Command:** `go test -race -count=1 ./internal/storage/ && go test -run '^$' -fuzz FuzzDecodeRecord -fuzztime 20s ./internal/storage/ && make check`
-
-### T1.4 — KeyDir index (2 h)
-- [x] Done
-- **Goal:** The concurrent in-memory index from ARCHITECTURE §4.
-- **Files/Packages Touched:** `internal/index/` (`keydir.go`, tests, benchmark).
-- **Dependencies:** T1.1.
-- **Acceptance Criteria:**
-  - `CommandIndex` has exactly the four design-doc fields. `KeyDir` offers `Get`, `Put` (returns previous entry and whether it existed), `Delete` (same), `Len`, `UpdateIf(key, cond, new) bool`.
-  - Keys are copied on insert; mutating the caller's slice afterwards does not affect the map.
-  - A concurrent test with mixed readers and writers passes under `-race` and ends in a state equal to a mutex-protected reference map.
-  - `UpdateIf` tests cover: condition true, condition false, key absent.
-  - A benchmark inserts 1,000,000 keys of 16–32 bytes and reports heap bytes per key via `b.ReportMetric`.
-- **Verification Command:** `go test -race -count=1 ./internal/index/ && go test -run '^$' -bench KeyDir -benchtime 1x ./internal/index/ && make check`
-
-### T1.5 — Segments and the segment set (3.5 h)
-- [x] Done
-- **Goal:** Append to an active segment, read from any segment, roll, and manage the set of open files.
-- **Files/Packages Touched:** `internal/storage/` (`names.go`, `segment.go`, `store.go`, tests).
-- **Dependencies:** T1.2, T1.3.
-- **Acceptance Criteria:**
-  - File naming and parsing for `seg_<id>.data`, `compact_<id>.data`, `compact_<id>.tmp` (10-digit IDs); unknown names are ignored, malformed IDs are an error.
-  - `Store` can: create an active segment with a given ID; `Append(frame)` returning `(fileID, offset)`; `ReadAt(fileID, offset, n)`; `Roll(nextID)` which syncs and seals the active file, creates the next and calls `SyncDir`; register an existing sealed file; `Drop(ids)`; `SyncActive`; `DiskBytes`; `Close`.
-  - `ReadAt` on an unknown or dropped ID returns `ErrSegmentNotFound`. Reads from the active segment see bytes just appended.
-  - `Drop` closes files only after removing them from the set (ARCHITECTURE §6); a concurrent read/drop test passes under `-race`.
-  - `Append` is documented as requiring external serialisation; `Store.mu` protects only the set.
-- **Verification Command:** `go test -race -count=1 ./internal/storage/ && make check`
-
-### T1.6 — Segment scanner (2.5 h)
-- [x] Done
-- **Goal:** Iterate the records of one file in order and report precisely where and why iteration stopped — the primitive that recovery and compaction share.
-- **Files/Packages Touched:** `internal/storage/` (`scanner.go`, tests).
-- **Dependencies:** T1.5.
-- **Acceptance Criteria:**
-  - The scanner yields `(record, recordOffset, valueOffset)` for each valid record and ends with one of: clean EOF, or a corruption error carrying the offset of the first bad byte.
-  - Cases covered: empty file, one record, many records, header cut short, payload cut short, CRC mismatch mid-file, oversized length field, unknown type.
-  - It reads with `ReadAt` in bounded chunks and never loads a whole segment into memory.
-  - No allocation is sized from an unvalidated length.
-- **Verification Command:** `go test -race -count=1 -run 'Scan' ./internal/storage/ && make check`
-
-**Week 1 exit check:** `make check` green; `make cover` shows `internal/storage`, `internal/index` and `internal/vfs` each above 85%.
-
----
-
-## Week 2 — Crash-safe engine (16 h)
-
-Goal: an embedded engine that passes the design doc's fault-injection scenarios 1 and 3.
-
-### T2.1 — SimFS core (3 h)
-- [x] Done
-- **Goal:** An in-memory `vfs.FS` that behaves like `OSFS`, ready to have faults added.
-- **Files/Packages Touched:** `internal/vfs/simfs/` (`simfs.go`, `file.go`, tests).
-- **Dependencies:** T1.2.
-- **Acceptance Criteria:**
-  - `SimFS` passes `vfstest.RunFSTests` unchanged.
-  - Open handles keep working after rename or remove; reads see unsynced bytes; each file tracks its synced length.
-  - `Lock` semantics match `OSFS`.
-  - Safe for concurrent use (a parallel read/write test passes under `-race`).
-  - No use of the wall clock or global randomness.
-- **Verification Command:** `go test -race -count=1 ./internal/vfs/... && make check`
-
-### T2.2 — Engine: open, put, get, delete, close (3 h)
-- [x] Done
-- **Goal:** The façade from ARCHITECTURE §5.1–5.3, §5.6 and §10 working on an empty directory.
-- **Files/Packages Touched:** `internal/engine/` (`engine.go`, `options.go`, `errors.go`, `stats.go`, tests).
-- **Dependencies:** T1.4, T1.6, T2.1.
-- **Acceptance Criteria:**
-  - `Open` creates the directory, takes `LOCK` (a second `Open` on the same directory returns `ErrLocked`), and creates the first active segment. Replay of existing data is **not** in this ticket: `Open` on a non-empty directory may return a "not implemented" error.
-  - `Put`/`Get`/`Delete` follow the flows exactly, including the single writer lock around append + KeyDir update and the size-limit errors.
-  - Segments roll at `MaxSegmentSize`; keys written before a roll remain readable.
-  - `Delete` of a missing key returns `ErrKeyNotFound` and writes nothing (file size unchanged).
-  - `Close` is idempotent; every method afterwards returns `ErrClosed`.
-  - `liveBytes` and `diskBytes` are maintained and exposed via `Stats()`; a test checks them after overwrites and deletes.
-  - Tests run on `SimFS` with 4 KiB segments, plus one end-to-end test on `OSFS`.
-- **Verification Command:** `go test -race -count=1 ./internal/engine/ && make check`
-
-### T2.3 — Recovery and the invariant checker (3.5 h)
-- [x] Done
-- **Goal:** Rebuild KeyDir on `Open` per ARCHITECTURE §5.4, and a test helper that proves the design doc's invariants.
-- **Files/Packages Touched:** `internal/engine/` (`recovery.go`, `recovery_test.go`, `invariants_test.go`).
-- **Dependencies:** T2.2.
-- **Acceptance Criteria:**
-  - Close-and-reopen returns every key with its latest value and no deleted key, across several segments.
-  - Startup deletes `*.tmp` files and applies the supersede rule (tested with hand-built directories: a `compact_<M>.data` plus older and newer segments).
-  - A torn or corrupt tail in the highest-ID file is truncated and the file synced; all earlier records survive.
-  - The same damage in a lower-ID file makes `Open` fail with `ErrCorrupt` naming the file and offset, and leaves the directory untouched.
-  - `Open` always creates a new active segment with ID `max+1`.
-  - `checkInvariants(t, …)` re-scans the directory independently of the engine and asserts: KeyDir size equals the count of keys whose last record is a PUT, and every KeyDir entry reads back with a valid CRC and matching key. It is called in every reopen test.
-  - `liveBytes` after recovery equals its value before the restart.
-- **Verification Command:** `go test -race -count=1 -run 'Recover|Reopen|Invariant' ./internal/engine/ && make check`
-
-### T2.4 — SimFS fault injection (3 h)
-- [x] Done
-- **Goal:** The four deterministic faults from ARCHITECTURE §11.
-- **Files/Packages Touched:** `internal/vfs/simfs/` (`faults.go`, tests).
-- **Dependencies:** T2.1.
-- **Acceptance Criteria:**
-  - Fail the Nth call of a chosen operation (write, sync, create, rename, remove, truncate) with a chosen error; fires once.
-  - Tear a write at global byte N: the prefix is applied, then the FS is crashed.
-  - Quota: a write that does not fit applies the bytes that do and returns a short count with `vfs.ErrNoSpace`; removing files frees quota.
-  - After a crash every FS and file call returns `ErrCrashed`; `Restart()` revives the FS but old handles stay dead; `Restart(LoseUnsynced)` cuts each file back to its synced length.
-  - A counter of bytes written is readable so tests can choose crash points.
-  - Each fault has its own unit test; the conformance suite still passes with no faults armed.
-- **Verification Command:** `go test -race -count=1 ./internal/vfs/simfs/ && make check`
-
-### T2.5 — Write-failure handling, sync policies, scenarios 1 and 3 (3.5 h)
-- [x] Done
-- **Goal:** Make failed writes harmless (ARCHITECTURE §5.1 step 4–5, §7) and prove it with the design doc's scenarios.
-- **Files/Packages Touched:** `internal/engine/` (`engine.go`, `sync.go`, `fault_test.go`).
-- **Dependencies:** T2.3, T2.4.
-- **Acceptance Criteria:**
-  - A failed or short append truncates the active file to its previous size, leaves KeyDir and counters unchanged, and returns an error; the next `Put` succeeds and recovery sees no garbage.
-  - A failed truncate or a failed fsync switches the engine to read-only: writes return `ErrReadOnly`, reads still work, `Stats().ReadOnly` is true.
-  - `sync=always` fsyncs before returning; `sync=interval` runs a ticker goroutine that syncs outside the writer lock and stops on `Close`; `sync=never` syncs only on roll and `Close`. The ticker is driven by an injectable clock or channel in tests (no sleeping).
-  - **Scenario 1** (`TestCrash_PartialWrite`): tear a `Put` after the header, restart, reopen: the record is gone, earlier data intact, invariants hold.
-  - **Scenario 3** (`TestFault_NoSpace`): 1 MB quota, fill to about 999 KB, a 10 KB `Put` returns `ErrNoSpace`, KeyDir unchanged, a small `Put` and all `Get`s still work.
-  - Power-loss test: with `sync=always` and `Restart(LoseUnsynced)` no acknowledged write is lost; with `sync=never` the recovered state is a prefix of the acknowledged history and invariants hold.
-- **Verification Command:** `go test -race -count=1 -run 'TestCrash_|TestFault_|Sync' ./internal/engine/ && make check`
-
-**Week 2 exit check:** `make check` green; scenarios 1 and 3 pass 50 times in a row (`go test -race -count=50 -run 'TestCrash_PartialWrite|TestFault_NoSpace' ./internal/engine/`).
-
----
-
-## Week 3 — Compaction and the TCP server (17.5 h)
-
-Goal: space is reclaimed safely, and the database is usable from `redis-cli`.
-
-### T3.1 — Compactor: merge algorithm (4 h, two sessions)
+## G2 — Simulator crash model and one fault injector (2.5 h)
 - [ ] Done
-- **Goal:** ARCHITECTURE §5.5 end to end on the happy path, callable as `Engine.Compact`.
-- **Files/Packages Touched:** `internal/compactor/` (`compactor.go`, tests), `internal/engine/` (`compact.go`, tests), `internal/storage/` (temp-file create/commit helpers on `Store` if needed).
-- **Dependencies:** T2.5.
-- **Acceptance Criteria:**
-  - `Engine.Compact` rolls the active segment, reserves the output ID and starts the new active segment under the writer lock, then runs the merge without holding it.
-  - After a merge the directory contains exactly `compact_<M>.data` and the segments newer than `M`; disk usage drops; every key reads back correctly; deleted keys stay deleted after a reopen.
-  - Liveness uses exact `(FileID, ValueOffset)` equality; the index swap uses `UpdateIf` in batches of at most 1024 keys.
-  - The step order in ARCHITECTURE §5.5 is followed exactly, including fsync before rename and both `SyncDir` calls (asserted through SimFS call counters or an operation log).
-  - Concurrency test: writers, deleters and readers run during a merge; the final state equals a reference model, before and after a reopen, under `-race`.
-  - A second `Compact` while one runs returns `ErrCompactionRunning`.
-  - An injected write error during the merge removes the `.tmp`, leaves all data readable and the engine writable.
-- **Verification Command:** `go test -race -count=1 ./internal/compactor/ ./internal/engine/ -run 'Compact' && make check`
+- **Goal:** The simulator can produce every failure DD 3.3 lists, one injector reaches every fault point, and crash tests chain a second failure.
+- **Read first:** DD 3.3, 3.5 (fault points); ARCHITECTURE §11, §13.
+- **Files/Packages Touched:** `internal/vfs/` (`vfs.go` doc comments), `internal/vfs/simfs/` (`faults.go`, `simfs.go`, `file.go`, tests), `internal/vfs/vfstest/`, test files in `internal/storage/` and `internal/engine/` (porting off the private `faultFS` doubles).
+- **Dependencies:** G1.
+- **Parts and Acceptance Criteria:**
+  - **A. VFS contract:** the `FS`/`File` doc comments state the four promises of ARCHITECTURE §11. Both implementations pass the conformance suite, extended with a test per promise that both can show.
+  - **B. One fault injector:**
+    - `FailNth(op, n, err)` with an optional skip count can fail every FS and File method listed in ARCHITECTURE §11. It fires once and can be disarmed.
+    - The engine and storage `faultFS` doubles are deleted and their tests ported.
+  - **C. Crash model:**
+    - `Restart(KeepAll)`, `Restart(LoseUnsynced)` and `Restart(KeepUnsyncedPrefix(rng))`.
+    - Directory operations stay pending until `SyncDir`, and a power-loss restart undoes the pending ones.
+    - An operation log records namespace changes and syncs, in order.
+    - Each mode has its own unit test.
+  - **D. Chained failures:**
+    - Full scenario 4 (`TestCrash_RestartThenPowerLoss`) with both loss modes.
+    - Split `TestCrash_PartialWrite` into a process-crash test and a power-loss test that keeps part of the torn record, so the power-loss half can fail if recovery keeps the tail.
+  - **E. Every fault point in `Open`:**
+    - A loop fails each FS call that `Open` makes, one at a time (k = 1, 2, … until `Open` succeeds).
+    - After each failure the directory is unchanged and the next `Open` succeeds.
+    - The final message lists any error block in `Open`/recovery that is still unreached, with the reason.
+- **Verification Command:** `make check && go test -race -count=1 ./internal/vfs/... && go test -race -count=10 -run 'TestCrash_|TestFault_|Open' ./internal/storage/ ./internal/engine/`
 
-### T3.2 — Compaction crash safety and the read race (3 h)
+## G3 — Commit path, group commit, concurrency and errors (3.5 h)
 - [ ] Done
-- **Goal:** Prove a crash at any point of a merge loses nothing and resurrects nothing (design doc scenario 2), and close the Get-versus-drop race.
-- **Files/Packages Touched:** `internal/engine/` (`engine.go` Get retry, `compact_crash_test.go`), `internal/compactor/` (cancellation).
-- **Dependencies:** T3.1.
-- **Acceptance Criteria:**
-  - **Scenario 2** (`TestCrash_InterruptedCompaction`): crash while writing the `.tmp`; after reopen the `.tmp` is gone, the original segments are in use, no key lost.
-  - Crash-point sweep: for every write, sync, rename and remove performed by one merge, crash at that point, reopen, compare with the model and run the invariant checker. Includes the window after the rename and before the inputs are deleted, with a workload that contains deleted keys (resurrection check).
-  - `Get` retries the KeyDir lookup on `ErrSegmentNotFound` (at most 3 attempts); a stress test with continuous reads during repeated merges never returns an error or a wrong value.
-  - Cancelling the context (and `Engine.Close`) stops a running merge promptly and removes its `.tmp`.
-- **Verification Command:** `go test -race -count=1 -run 'TestCrash_InterruptedCompaction|CompactCrash|GetDuringCompact|CompactCancel' ./internal/engine/ && make check`
+- **Goal:** One commit path owns the ordering rule and group commit, the interleavings that matter are deterministic tests, the read-only state has one owner, and every error leaving the engine is translated. Part of the scope extension (group commit).
+- **Read first:** DD 2.3 (all), 2.6, 2.7, 2.8.3; ARCHITECTURE §4 (`applyLocked`), §5.1–5.3, §5.6–5.7, §6, §8, §10.
+- **Files/Packages Touched:** `internal/engine/` (new `commit.go`, `engine.go`, `errors.go`, `options.go`, `stats.go`, `sync.go`, tests); `internal/storage/` (`store.go`, `errors.go`, tests); `internal/index/` (tests only).
+- **Dependencies:** G2.
+- **Parts and Acceptance Criteria:**
+  - **A. Commit path (DD 2.3.1):**
+    - `Put` and `Delete` go through a leader-based queue: batch cap 128 requests or 4 MiB; under `always`, one `SyncActive` per batch; KeyDir is applied after the sync.
+    - `applyLocked` is the only writer of KeyDir and `liveBytes`, and replay uses it too.
+    - Failure tests per DD 2.3.1.7: a failed write in the middle of a batch; a failed truncate; a failed shared fsync, after which every waiter gets `ErrReadOnly` and KeyDir is unchanged.
+    - Fsyncs per batch are asserted from the SimFS operation log.
+  - **B. Hooks (ARCHITECTURE §6):** `afterAppend`, `afterDeleteCheck` and `afterLookup`, each with a deterministic test:
+    - two `Put`s of one key end with `Get` equal to the log, before and after reopen (catches sabotage 12);
+    - two `Delete`s of one key: exactly one succeeds and exactly one tombstone exists (sabotage 18);
+    - a file dropped between `Get`'s lookup and read is retried, and after three failures the result is `ErrCorrupt`.
+  - **C. One read-only owner:**
+    - The engine's `readOnly` flag is gone; `writableLocked` and `Stats().ReadOnly` read `Store.Writable()`.
+    - A `Drop` whose `SyncDir` fails makes `Stats().ReadOnly` true at once.
+    - `reopen()` and every fault test check ARCHITECTURE §13 item 5.
+  - **D. Store guard:** `Store.writeMu` taken with `TryLock`. Overlapping calls return `storage.ErrConcurrentWrite` (test with 8 goroutines calling `Append` directly). The `Store` doc says `ReadAt` is safe concurrently with `Close`.
+  - **E. Errors (DD 2.3.3, ARCHITECTURE §8):**
+    - Two-stage translation.
+    - A table test (operation × injected lower-layer failure → engine error), including "no space plus a failed truncate → `ErrReadOnly`" (sabotage 16).
+    - A precedence test.
+    - IDs exhausted → read-only (`CreateActive` near `math.MaxUint32`).
+    - Every exported engine method's doc comment lists its errors.
+  - **F. Remaining scenarios:**
+    - A flipped byte in a stored value → `Get` returns `ErrCorrupt` (sabotage 15).
+    - A torn tombstone keeps the old value after restart.
+    - `Close` racing `Get`/`Put`: every call returns its normal result or `ErrClosed`.
+    - `SyncInterval` with a policy other than `interval` is rejected (DD 2.8.3).
+    - `Stats` gains `Segments` and `DataFiles`.
+    - A KeyDir test where writers share keys and are checked against a model.
+- **Verification Command:** `make check && go test -race -count=20 -run 'Commit|Group|Hook|SameKey|Translate|ReadOnly|Close' ./internal/storage/ ./internal/index/ ./internal/engine/`
 
-### T3.3 — Automatic compaction trigger (2 h)
+## G4 — Names, references, tooling, first properties (2.5 h)
 - [ ] Done
-- **Goal:** Start a merge when garbage crosses the threshold (ARCHITECTURE §5.5 "Trigger", §12).
-- **Files/Packages Touched:** `internal/engine/` (`compact.go`, `options.go`, `stats.go`, tests).
-- **Dependencies:** T3.2.
-- **Acceptance Criteria:**
-  - A background goroutine evaluates `1 - liveBytes/diskBytes ≥ CompactRatio && diskBytes ≥ CompactMinBytes` every `CompactInterval`; `0` disables it.
-  - Tests drive the ticker through an injectable channel/clock: no merge below the threshold, one merge above it, no overlapping merges.
-  - `Stats()` exposes key count, segment count, disk bytes, live bytes, garbage ratio, read-only flag and completed-compaction count.
-  - A failed automatic merge is logged and retried on a later tick; it never makes the engine read-only by itself.
-  - `Close` stops the goroutine and waits for it.
-- **Verification Command:** `go test -race -count=1 -run 'AutoCompact|Stats' ./internal/engine/ && make check`
+- **Goal:** The code speaks the glossary, every comment cites a real clause, and mutation testing, fuzzing and property-based tests run in the workflow.
+- **Read first:** ARCHITECTURE §3.4, §13; DD 3.4, 3.5.
+- **Files/Packages Touched:** every package under `internal/` (renames and comments); `.golangci.yml`; `Makefile` (`mutate`, `fuzz`); `.github/workflows/ci.yml`; `go.mod`/`go.sum` (`pgregory.net/rapid`, test-only); `internal/storage/` and `internal/engine/` tests; new `MUTATION.md`.
+- **Dependencies:** G3.
+- **Parts and Acceptance Criteria:**
+  - **A. Renames:**
+    - `ErrSegmentNotFound` → `ErrFileNotFound`, `ErrSegmentDamaged` → `ErrStoreDamaged`, `CommandIndex` → `Entry`.
+    - `storage.Header` and `DecodeHeader` are unexported.
+    - No comment says "immutable", "inactive" or "read-only handle".
+  - **B. References:**
+    - `grep -rn 'invariant [0-9]' internal .golangci.yml` finds nothing.
+    - Every replaced comment cites a DD clause or ARCHITECTURE section that exists.
+    - The `depguard` messages are updated.
+  - **C. Test readability:**
+    - The five `Register` refusals become a named table test.
+    - `TestEngine_EndToEndOnOSFS` is split by behaviour.
+    - `TestSync_AlwaysOnOSFS` and `TestKeyDir_EmptyKeyIsDistinct` are renamed or reshaped so their names say what they check.
+    - `TestScanner_Corruption`'s limits are declared next to it.
+  - **D. Properties and fuzzing:**
+    - DD 3.4 properties 2, 3, 5 and 6 are written with `rapid`; failing cases are saved under `testdata/rapid/`.
+    - `FuzzScanLog` is added.
+    - `make fuzz` runs every fuzz target that exists, and the corpus lives in `testdata/fuzz/`.
+  - **E. Mutation testing:**
+    - `make mutate` runs the ARCHITECTURE §13 recipe.
+    - `MUTATION.md` records the run (tool, command, killed/lived/not covered) and classifies every survivor as a real gap, equivalent or defensible. Real gaps get a test.
+    - Efficacy on storage/index/engine is ≥ 90%.
+  - **F. CI:**
+    - a job that reruns the seeded packages with a date-based seed and prints it;
+    - each fuzz target for 30 s;
+    - a `make mutate` job.
+- **Verification Command:** `make check && make fuzz && make mutate && ! grep -rn 'invariant [0-9]' internal .golangci.yml`
 
-### T3.4 — RESP parser and writer (3 h)
+## G5 — Compactor (3.5 h)
 - [ ] Done
-- **Goal:** Read requests and write replies per ARCHITECTURE §9, independent of the engine.
-- **Files/Packages Touched:** `internal/server/` (`resp.go`, `resp_test.go`, `resp_fuzz_test.go`).
-- **Dependencies:** T1.1.
-- **Acceptance Criteria:**
-  - `ReadCommand(*bufio.Reader, limits)` returns the argument list for a RESP array of bulk strings or an inline line; binary-safe for bulk payloads (including `\r\n` and NUL bytes).
-  - Limits are enforced before allocation: inline line ≤ 64 KiB, ≤ 8 elements, bulk length ≤ limit, negative or non-numeric lengths rejected, missing `\r\n` rejected. Violations return a typed protocol error.
-  - A clean EOF between commands is distinguishable from an EOF in the middle of one.
-  - Writers for simple string, error, integer, bulk and nil bulk.
-  - Table tests cover truncated frames at every byte position of a sample request.
-  - `FuzzParseFrame` never panics and never allocates beyond the limits.
-- **Verification Command:** `go test -race -count=1 ./internal/server/ && go test -run '^$' -fuzz FuzzParseFrame -fuzztime 20s ./internal/server/ && make check`
+- **Goal:** DD 2.5 end to end (without the hint file), callable as `Engine.Compact`, crash-safe at every step and race-free with `Get`. Replaces T3.1 and T3.2.
+- **Read first:** DD 2.3.2.5, 2.5, 2.7.3, 3.3 (scenario 2); ARCHITECTURE §4 (`UpdateIfBatch`), §5.5, §6.
+- **Files/Packages Touched:** `internal/compactor/` (`compactor.go`, tests); `internal/engine/` (`compact.go`, tests); `internal/index/` (`UpdateIfBatch`, tests); `internal/storage/` (`SealedIDs`, temp-file helpers, tests).
+- **Dependencies:** G3.
+- **Parts and Acceptance Criteria:**
+  - **A. Merge:**
+    - `Engine.Compact` rolls, reserves `M` and creates the active segment `M+1` under the writer lock, then merges without it.
+    - Afterwards the directory holds exactly `compact_<M>.data` and the newer segments, disk usage drops, every key reads back, and deleted keys stay deleted after reopen.
+    - Liveness uses exact `(FileID, ValueOffset)` equality. The swap uses `UpdateIfBatch` with ≤ 1024 keys per lock.
+  - **B. Order and durability:**
+    - The step order of ARCHITECTURE §5.5 is asserted from the SimFS operation log: fsync before rename, `SyncDir` after rename and after the deletes.
+    - A failed sync or `SyncDir` makes the engine read-only. Any other failure (write error, no space, cancellation) removes the `.tmp` and leaves the engine writable (DD 2.5.7).
+  - **C. Concurrency:**
+    - Hooks `afterCopy` and `afterSwap` get deterministic tests: a `Put` and a `Delete` during the merge must win.
+    - A stress test runs writers, deleters and readers during repeated merges; the final state equals a model before and after reopen, under `-race`.
+    - A second `Compact` returns `ErrCompactionRunning`.
+  - **D. Scenario 2 and crash sweep:** for every write, sync, rename and remove of one merge, crash at that point:
+    - as a process crash;
+    - as a power loss;
+    - as a power loss after a completed restart.
 
-### T3.5 — TCP server and command dispatch (3.5 h)
+    Each case is compared with the model, includes deleted keys (resurrection check) and runs `reopen()`.
+  - **E. Cancellation:** cancelling the context, or `Engine.Close`, stops a merge promptly and removes its `.tmp`.
+- **Verification Command:** `make check && go test -race -count=1 -run 'Compact|InterruptedCompaction|GetDuringCompact' ./internal/index/ ./internal/compactor/ ./internal/engine/`
+
+## G6 — Hint files, automatic trigger, core-size checkpoint (3 h)
 - [ ] Done
-- **Goal:** Serve the command table of ARCHITECTURE §9 over TCP.
-- **Files/Packages Touched:** `internal/server/` (`server.go`, `conn.go`, `commands.go`, tests).
-- **Dependencies:** T3.3, T3.4.
-- **Acceptance Criteria:**
-  - All commands and aliases in the contract table behave as specified, case-insensitively, with the exact reply types.
-  - Engine errors map to the documented error codes through one function; an unexpected error yields `-ERR internal` and a log line, never internal text.
-  - Wrong arity and unknown commands keep the connection open; protocol errors close it.
-  - Pipelining: 100 commands written in one packet produce 100 replies in order.
-  - `MaxConns` is enforced without blocking the accept loop; idle and write deadlines are set.
-  - `Shutdown(ctx)` stops accepting, lets in-flight commands finish, then closes remaining connections; no goroutine leaks (asserted by waiting on the server's `WaitGroup`).
-  - Tests use a fake store for dispatch and one integration test with a real engine on `SimFS` over a `127.0.0.1:0` listener.
-- **Verification Command:** `go test -race -count=1 ./internal/server/ && make check`
+- **Goal:** Startup reads hints instead of compaction outputs, with a safe fallback; compaction starts by itself; and we know whether the core reaches 3,000 lines. Part of the scope extension (hint files); replaces T3.3.
+- **Read first:** DD 2.2.2, 2.4.6, 2.5.4, 2.8, 3.4 (property 7), 4.4; ARCHITECTURE §3.2, §5.4 step 3, §5.5 steps 2 and 4, §12.
+- **Files/Packages Touched:** `internal/storage/` (new `hint.go`, `names.go`, tests, `FuzzDecodeHint`); `internal/compactor/` (hint writing); `internal/engine/` (`recovery.go` hint path, `compact.go` trigger, `options.go`, `stats.go`, tests).
+- **Dependencies:** G5.
+- **Parts and Acceptance Criteria:**
+  - **A. Codec:** `HintWriter` and `ReadHint` per ARCHITECTURE §3.2. A golden test pins the bytes.
+  - **B. Trust rules:** a table test with one row per trust rule of DD 2.4.6 shows that breaking it rejects the hint, falls back to a full scan and produces the same KeyDir.
+  - **C. Hint writing and loading:**
+    - The compactor writes the hint per DD 2.5.4; a non-sync failure leaves the merge complete without a hint.
+    - Recovery loads trusted hints and removes rejected or orphaned ones.
+    - The crash sweep from G5 is extended to every step of hint writing.
+  - **D. Property 7:** the KeyDir built from hints equals the one built by a full scan (option `ignoreHints`) on random histories with compactions. `FuzzDecodeHint` is added.
+  - **E. Automatic trigger (old T3.3):**
+    - It evaluates `1 - liveBytes/diskBytes ≥ CompactRatio && diskBytes ≥ CompactMinBytes` every `CompactInterval`, with `0` disabling it.
+    - The ticker is driven by an injectable channel.
+    - Tests: no merge below the threshold, one above it, no overlap.
+    - A failed merge is logged and retried later. It makes the engine read-only only if a sync failed (DD 2.5.7).
+    - `Stats` gains the completed-compaction count. `Close` waits for the goroutine.
+  - **F. Core-size checkpoint (DD 4.4):**
+    - Count the core with the DD 4.4 command (the Professor's rule: no `engine/options.go`, `engine/errors.go` or `doc.go`; it gave 1,374 at the midterm). Report the count and project G7–G9 (the server and benchmarks add no core lines).
+    - If the projection is below 3,000, **stop and ask the user** to pick a third extension (candidates: incremental compaction, `MSET` batches, TTL). It then gets its own group G6b, and the DD needs an update.
+- **Verification Command:** `make check && go test -race -count=1 -run 'Hint|AutoCompact|Stats' ./internal/storage/ ./internal/compactor/ ./internal/engine/ && go test -run '^$' -fuzz FuzzDecodeHint -fuzztime 30s ./internal/storage/ && cloc --quiet --include-lang=Go --fullpath --not-match-f='(_test\.go|/doc\.go|internal/engine/(options|errors)\.go)$' internal/storage internal/index internal/engine internal/compactor`
 
-### T3.6 — Binary, flags and graceful shutdown (2 h)
+## G7 — RESP server and the `tinycask` binary (3.5 h)
 - [ ] Done
-- **Goal:** A runnable `tinycask` server with the flags of ARCHITECTURE §12 and a scripted smoke test.
-- **Files/Packages Touched:** `cmd/tinycask/main.go`, `scripts/smoke.sh`, `Makefile` (`smoke` target).
-- **Dependencies:** T3.5.
-- **Acceptance Criteria:**
-  - All flags in the configuration table exist with the documented defaults; invalid values produce a usage error before the data directory is touched.
-  - SIGINT and SIGTERM trigger server shutdown, then `engine.Close()`, and exit code 0.
-  - `scripts/smoke.sh` builds the binary, starts it on a free port in a temp directory, and checks with `redis-cli`: `PING`, `SET`/`GET`, `DEL`, a binary value, `INFO`, `COMPACT`; then `kill -9`, restart, the key is still there; then SIGTERM and exit code 0; then a second instance on the same directory fails with a "locked" message.
-  - `redis-benchmark -p <port> -t set,get -n 10000 -q` completes without protocol errors (it may warn that `CONFIG` is unsupported).
-- **Verification Command:** `make check && ./scripts/smoke.sh`
+- **Goal:** A runnable server speaking the DD's RESP2 subset, compatible with `redis-cli` and `redis-benchmark`. Replaces T3.4–T3.6.
+- **Read first:** DD 2.1, 2.1.1, 2.8; ARCHITECTURE §9, §12.
+- **Files/Packages Touched:** `internal/server/` (`resp.go`, `server.go`, `conn.go`, `commands.go`, tests, `FuzzParseRequest`); `cmd/tinycask/main.go`; `scripts/smoke.sh`; `Makefile` (`smoke`).
+- **Dependencies:** G5 (G6 for the `INFO` compaction count).
+- **Parts and Acceptance Criteria:**
+  - **A. Parser and writer:**
+    - `ReadRequest(*bufio.Reader, limits)` handles RESP arrays and inline lines split on runs of spaces/tabs.
+    - It is binary-safe, and a clean EOF is distinguishable from a truncated request.
+    - There are reply writers for every reply type.
+    - Each parser limit is tested at the limit, one above it, and with a huge declared length followed by no data.
+    - Truncation is tested at every byte of a sample request.
+    - `FuzzParseRequest` is added.
+  - **B. Dispatch:**
+    - Every command and alias behaves as specified, case-insensitively.
+    - Replies are compared byte for byte with the Redis values listed in DD 2.1.1, and each listed difference has a test.
+    - One function maps engine errors to codes; anything unexpected becomes `-ERR internal` plus a log line.
+    - Wrong arity and unknown commands (including `CONFIG`) keep the connection open; protocol errors close only that connection.
+  - **C. Server:**
+    - Pipelining: 100 commands in one packet get 100 ordered replies.
+    - `MaxConns` is enforced without blocking accept; idle and write deadlines are set.
+    - `Shutdown(ctx)` drains connections with no goroutine leaks.
+    - Tests use a fake store, plus one integration test with a real engine on `SimFS` over `127.0.0.1:0`.
+  - **D. Binary:**
+    - All ARCHITECTURE §12 flags exist; invalid or contradictory values give a usage error before the directory is touched.
+    - SIGINT/SIGTERM shut down gracefully with exit code 0.
+    - `scripts/smoke.sh` checks `PING`, `SET`/`GET`, `DEL`, a binary value, `INFO`, `COMPACT`; then `kill -9`, restart, and the key is still there; then SIGTERM and exit 0; then a second instance on the same directory fails with "locked".
+    - `redis-benchmark -t set,get,ping -n 10000 -q` completes; a `CONFIG` warning is fine.
+- **Verification Command:** `make check && go test -run '^$' -fuzz FuzzParseRequest -fuzztime 30s ./internal/server/ && ./scripts/smoke.sh`
 
-**Week 3 exit check:** `make check` and `./scripts/smoke.sh` green.
-
----
-
-## Week 4 — Proof, measurements and polish (14.5 h + 3 h buffer)
-
-Goal: evidence that the design doc's guarantees hold, numbers for the report, and a tagged release.
-
-### T4.1 — Model-based crash test (4 h, two sessions)
+## G8 — Proof: model and properties, coverage, fuzz hardening (3 h)
 - [ ] Done
-- **Goal:** The randomized test from design doc §3.4: random operations and crash points checked against a model.
-- **Files/Packages Touched:** `internal/engine/` (`model_test.go`).
-- **Dependencies:** T3.3.
-- **Acceptance Criteria:**
-  - A seeded generator issues `Put`, `Delete`, `Get` and `Compact` over a small key space with small segments, with a crash at a random byte count; several crash/restart cycles per seed.
-  - After each restart: every acknowledged operation is reflected; the interrupted operation is either fully applied or absent; `Get` results match the model; the invariant checker passes.
-  - A second mode uses `Restart(LoseUnsynced)` with `sync=never` and asserts the recovered state equals the model at some prefix of the acknowledged history, no older than the last successful sync.
-  - `-seed` and `-iterations` test flags exist; the seed is logged on failure and reproduces the failure exactly.
-  - The default run (in `make test`) takes under 10 seconds; 2,000 iterations pass locally.
-  - Any bug found is fixed in this ticket with a dedicated regression test.
-- **Verification Command:** `go test -race -count=1 -run 'TestModel' ./internal/engine/ -args -iterations 2000 && make check`
+- **Goal:** Evidence that the DD's guarantees hold for any input the generators produce, plus the coverage and fault-point targets. Replaces T4.1 and T4.4.
+- **Read first:** DD 2.7.1, 3.3, 3.4 (properties 1, 4, 8), 3.5, 3.6; ARCHITECTURE §13.
+- **Files/Packages Touched:** test files across `internal/` (`model_test.go`, property tests); `docs/design-doc.md` section 3.6 only (the traceability table; the hook will ask you); production code only to fix defects found, each with a regression test.
+- **Dependencies:** G6.
+- **Parts and Acceptance Criteria:**
+  - **A. Property 1 (engine model):**
+    - The generator covers all three sync policies; values from empty to larger than a segment (and above 1 MiB under raised limits); live and absent deletes; rolls; tears and quota cuts at random bytes; I/O errors; ticks; `Compact`; and limit changes between runs.
+    - Each history has several restarts of both kinds.
+    - Oracles: exact state after a process crash; a prefix no older than the last durability point after a power loss (DD 2.7.1); an interrupted operation is all or nothing; `Stats` matches the model after every step.
+    - `-iterations` flag. The default run takes under 10 s; 2,000 iterations pass locally. Failing seeds are kept as regression cases.
+  - **B. Property 4** (one key, many writers, all policies) **and property 8** (group commit: every acknowledged write survives a power loss with many writers; fsyncs ≤ batches).
+  - **C. Coverage:**
+    - `make cover` shows total > 85% and ≥ 90% for `storage`, `engine` and `compactor`.
+    - Every fault point is reached; the final message lists any uncovered line in the core packages with a one-line reason.
+  - **D. Hardening:**
+    - Every fuzz target runs 5 minutes with no failure; crashers are kept in `testdata/fuzz/` with a fix.
+    - `go test -race -count=20 ./...` passes.
+    - `make mutate` stays ≥ 90%, now including `compactor`; `MUTATION.md` is updated.
+  - **E. Traceability:** DD 3.6 lists a real test for every rule (no "заплановано" left), and each of those tests cites its clause in a comment.
+- **Verification Command:** `make check && go test -race -count=1 -run 'TestModel|TestProp' ./internal/engine/ -args -iterations 2000 && make cover && make mutate && go test -race -count=20 ./...`
 
-### T4.2 — Engine benchmarks and memory footprint (3 h)
+## G9 — Benchmarks, report, documentation and release (3 h)
 - [ ] Done
-- **Goal:** The four workloads of design doc §4.1 as `go test -bench`, plus the 1M-key memory check of §4.3.
-- **Files/Packages Touched:** `internal/engine/` (`bench_test.go`).
-- **Dependencies:** T3.3.
-- **Acceptance Criteria:**
-  - Benchmarks on `OSFS` in `b.TempDir()` with 16-byte keys and 256-byte values: `BenchmarkGet`, `BenchmarkPut`, `BenchmarkMixed` (80/15/5), `BenchmarkMixedDuringCompaction` (a merge of roughly 200 MB running for the measured interval).
-  - Each uses `b.RunParallel` and reports `p99-ns/op` and `ops/s` via `b.ReportMetric`, in addition to the defaults.
-  - A memory benchmark loads 1,000,000 keys and reports heap in use; the result is recorded, with a note if it falls outside 100–150 MB.
-  - Nothing asserts on timing; `make bench` runs them all.
-- **Verification Command:** `go test -run '^$' -bench 'Get|Put|Mixed' -benchtime 2s ./internal/engine/ && make check`
+- **Goal:** Numbers for DD 4.1 including both extensions, a README, docs that match the code, and a tagged release. Replaces T4.2, T4.3 and T4.5.
+- **Read first:** DD 4.1, 4.3, 4.4; ARCHITECTURE §13, §14.
+- **Files/Packages Touched:** `internal/engine/bench_test.go`; `scripts/bench.sh`; `Makefile` (`bench`, `bench-e2e`); `BENCHMARKS.md`; `README.md`; `ARCHITECTURE.md` and `docs/design-doc.md` **only for factual corrections, each confirmed by you**.
+- **Dependencies:** G7, G8.
+- **Parts and Acceptance Criteria:**
+  - **A. Engine benchmarks:**
+    - `BenchmarkGet`, `BenchmarkPut`, `BenchmarkMixed` (80/15/5) and `BenchmarkMixedDuringCompaction` (about 200 MB), on `OSFS` with 16-byte keys and 256-byte values.
+    - Each uses `b.RunParallel` and reports `p99-ns/op` and `ops/s`.
+    - Plus `BenchmarkPutAlways` with group commit on and off, `BenchmarkOpen` for 1M keys with and without hints, and the 1M-key memory measurement.
+    - Nothing asserts on timing. `make bench` runs them; today it runs nothing.
+  - **B. End to end:**
+    - `scripts/bench.sh` runs `redis-benchmark` with 50 clients: GET only, SET only, the mixed run, and the mixed run during `COMPACT`.
+    - `BENCHMARKS.md` records hardware, OS, Go version, policy and commands, plus a table against each DD target marked met or not met, with a paragraph for each miss.
+  - **C. README:**
+    - What it is, quick start, commands and the differences from Redis, flags, durability modes, how to run tests, fuzzing, mutation testing and benchmarks, known limitations.
+    - Links to the DD, ARCHITECTURE, `BENCHMARKS.md` and `MUTATION.md`.
+  - **D. Doc sync:** Opus lists every place where the code differs from ARCHITECTURE or the DD, and you approve each fix individually.
+  - **E. Release:**
+    - The final core LOC count, from the DD 4.4 command, is reported against ≥ 3,000.
+    - `make check` and `./scripts/smoke.sh` pass on a clean clone; then you tag `v0.1.0`.
+- **Verification Command:** `make check && make bench && ./scripts/bench.sh && test -s BENCHMARKS.md && ./scripts/smoke.sh && git status --short`
 
-### T4.3 — End-to-end benchmark script and report (2.5 h)
+## G10 — Pre-final self-review (2.5 h)
 - [ ] Done
-- **Goal:** Measured numbers through the TCP path, written up against the design doc's targets.
-- **Files/Packages Touched:** `scripts/bench.sh`, `BENCHMARKS.md`, `Makefile` (`bench-e2e` target).
-- **Dependencies:** T3.6, T4.2.
-- **Acceptance Criteria:**
-  - `scripts/bench.sh` starts a server in a temp directory and runs with `redis-benchmark`, 50 clients: GET only, SET only, a mixed run (three concurrent processes approximating 80/15/5, using a custom `DEL key:__rand_int__` command), and the mixed run again while `COMPACT` is executing.
-  - `BENCHMARKS.md` records hardware, OS, Go version, sync policy, the commands used, and a table of P99 and throughput per scenario next to the design-doc target, marked met or not met. Unmet targets get a one-paragraph explanation; the numbers are reported as measured.
-  - Includes the `go test -bench` results from T4.2.
-- **Verification Command:** `./scripts/bench.sh && test -s BENCHMARKS.md && make check`
-
-### T4.4 — Coverage and fuzz hardening (3 h)
-- [ ] Done
-- **Goal:** Reach the coverage targets of design doc §3.5 and shake out parser bugs.
-- **Files/Packages Touched:** test files across `internal/`; production code only to fix defects found.
-- **Dependencies:** T4.1.
-- **Acceptance Criteria:**
-  - `make cover` shows total coverage > 85%, and `internal/storage`, `internal/engine`, `internal/compactor` each ≥ 90%.
-  - Every SimFS fault type is exercised by at least one engine test; list them in the final message.
-  - Both fuzz targets run 5 minutes each with no failures; any crasher found is kept under `testdata/fuzz/` together with a fix.
-  - `go test -race -count=20 ./...` passes (flake check).
-  - Remaining uncovered lines in the three core packages are listed with a one-line reason each.
-- **Verification Command:** `make cover && go test -race -count=20 ./... && go test -run '^$' -fuzz FuzzDecodeRecord -fuzztime 5m ./internal/storage/ && go test -run '^$' -fuzz FuzzParseFrame -fuzztime 5m ./internal/server/`
-
-### T4.5 — README, documentation sync and release (2 h)
-- [ ] Done
-- **Goal:** Someone can clone, run and understand the project; the docs match the code.
-- **Files/Packages Touched:** `README.md`; `ARCHITECTURE.md` and `docs/design-doc.md` **only for factual corrections, each confirmed by you** (the hook will ask).
-- **Dependencies:** T4.3, T4.4.
-- **Acceptance Criteria:**
-  - `README.md` covers: what it is, quick start (`make run`, `redis-cli` examples), the command table, configuration flags, durability modes, how to run tests/fuzz/benchmarks, known limitations, and links to the design doc, architecture and benchmark report.
-  - Opus produces a list of every place where the code differs from `ARCHITECTURE.md` or the design doc; you approve each fix (to code or to docs) individually.
-  - Core LOC (non-test Go under `internal/` and `cmd/`) is counted and reported against the 2,500–3,000 budget.
-  - `make check` and `./scripts/smoke.sh` pass on a clean clone; then tag `v0.1.0` (by you).
-- **Verification Command:** `make check && ./scripts/smoke.sh && git status --short`
-
-### Buffer (3 h)
-Reserved for spillover. The likeliest consumers, in order: bugs surfaced by T4.1, the crash-point sweep in T3.2, and benchmark tuning in T4.3. If it is unused, spend it on a longer fuzz run and a second read-through of the diff of `internal/engine`.
+- **Goal:** Run the Professor's grading process on ourselves before the final: fresh sabotages, a bug hunt for combinations, and a review of mutation survivors. Fixing only the midterm findings is not enough (midterm report, priority 5).
+- **Read first:** `MIDTERM_FEEDBACK.md` §12 (sabotage categories), §10 (negative-scenario matrix), §11; DD 3.6.
+- **Files/Packages Touched:** new `SELF_REVIEW.md`; test files across `internal/`; production code only to fix defects found, each with a regression test.
+- **Dependencies:** G9.
+- **Parts and Acceptance Criteria:**
+  - **A. Sabotage round:**
+    - At least 15 new sabotages, designed from the DD and the code without looking at the tests, and covering every category in the midterm report's §12 list.
+    - Each one is applied in a temporary copy of the repository under the scratchpad (never as a branch of this checkout), run with `make test`, and recorded in `SELF_REVIEW.md` (caught or not, by which test).
+    - Every uncaught sabotage gets a test that catches it.
+  - **B. Negative-scenario matrix:**
+    - Rebuild the midterm §10 matrix (operations × failure classes) for the finished system, including compaction, hints, group commit and the server.
+    - Every M or P cell gets a test or a written reason.
+  - **C. Mutation review:** a fresh `make mutate` run, with every survivor in `MUTATION.md` reclassified.
+  - **D. Combination hunt:** at least five two-condition scenarios not yet tested (e.g. a compaction during a power loss after a restart, a rejected hint plus a torn newest segment, a group-commit batch that spans a roll with a failed sync) as tests. Any bug found is fixed.
+- **Verification Command:** `make check && test -s SELF_REVIEW.md && make mutate && go test -race -count=5 ./...`
 
 ---
 
@@ -357,10 +349,12 @@ Reserved for spillover. The likeliest consumers, in order: bugs surfaced by T4.1
 
 | Risk | Signal | Response |
 | --- | --- | --- |
-| Compaction (T3.1–T3.2) overruns | not green after 3 sessions | Ship manual `COMPACT` only; drop T3.3 (auto-trigger) |
-| Model test keeps finding bugs | T4.1 exceeds 6 h | Good news, but time-box: fix what is found, lower the default iteration count, note open seeds in the README |
-| Performance targets missed | T4.3 numbers below the doc's table | Report honestly in `BENCHMARKS.md`; do not add group commit or caching (out of scope) |
-| `redis-benchmark` incompatibility | handshake commands fail the run | Answer the specific command with a harmless reply inside T3.5; do not implement more of Redis |
-| A week slips | fewer than 4 tickets done by Friday | Cut in this order: T4.3 mixed-under-compaction run, T3.3, the `LoseUnsynced` mode of T4.1 |
+| A group is too large for one session | not green after one session, or context heavy | Commit the finished parts, continue from the next part in a fresh session |
+| Core below 3,000 at the G6 checkpoint | cloc projection < 3,000 | Add G6b with a third extension the user picks; update the DD first |
+| Compactor (G5) overruns | not green after 2 sessions | Keep manual `COMPACT`; move the automatic trigger to the end of G6 |
+| Property 1 keeps finding bugs | G8 exceeds 5 h | Good news, but time-box: fix what is found, lower the default iteration count, keep open seeds as regression cases |
+| Performance targets missed | G9 numbers below the DD table | Report honestly in `BENCHMARKS.md`; no caching or other new features |
+| `redis-benchmark` incompatibility | handshake commands fail the run | Answer the specific command with a harmless reply inside G7; do not implement more of Redis |
+| Time runs short | fewer groups done than planned | Cut in this order: G9 mixed-under-compaction run, G6 automatic trigger, part D of G10 |
 
-Never cut: T2.3, T2.5, T3.2 — they are the project's crash-safety claim.
+Never cut: G1, G2, G3, G5 part D, G8 part A. They are the project's crash-safety claim.
