@@ -22,9 +22,10 @@ var ErrBadFileName = errors.New("storage: malformed data file name")
 // (ARCHITECTURE §5.2).
 var ErrSegmentNotFound = errors.New("storage: segment not found")
 
-// ErrSegmentDamaged reports that a failed truncate or fsync left the active
-// segment in an unknown state. No more appends; engine goes read-only
-// (invariant 8).
+// ErrSegmentDamaged reports that the Store refuses writes for good: a failed
+// truncate, a failed fsync of a file or the directory, or no file ID left
+// (DD 2.3.1.7, DD 2.7.3). The engine reads this state through
+// Store.Writable and is read-only from then on.
 var ErrSegmentDamaged = errors.New("storage: active segment damaged")
 
 // ErrNoActiveSegment reports a write on a Store with no active segment yet.
@@ -37,6 +38,16 @@ var ErrSegmentOrder = errors.New("storage: file ID out of order")
 
 // ErrStoreClosed reports a call on a Store after Close.
 var ErrStoreClosed = errors.New("storage: store closed")
+
+// ErrConcurrentWrite reports a call to Append, CreateActive or Roll that
+// overlapped another one. The engine's writer lock rules this out, so it
+// means a caller bug, never a disk problem (ARCHITECTURE §6).
+var ErrConcurrentWrite = errors.New("storage: concurrent write call")
+
+// ErrIDsExhausted reports that the active segment already has the highest
+// uint32 ID, so there is no segment to roll to. The Store refuses writes
+// from then on (DD 2.1, Storage item 7).
+var ErrIDsExhausted = errors.New("storage: file IDs exhausted")
 
 // violation names the structure rule a record breaks (DD 2.2.1), shared by
 // Encode and Decode. Tests pick damage cases by these names.

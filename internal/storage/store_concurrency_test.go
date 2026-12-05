@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -11,7 +12,95 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Maks9m/TinyCask/internal/vfs"
+	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
+
+// TestStore_ConcurrentWriteGuardRefusesOverlap (ARCHITECTURE §6): while an
+// Append is inside its Write, a second Append, CreateActive or Roll returns
+// ErrConcurrentWrite and touches nothing. Register, Drop and ReadAt are not
+// writes to the active segment, so they still run.
+func TestStore_ConcurrentWriteGuardRefusesOverlap(t *testing.T) {
+	t.Parallel()
+	s, ffs, dir, _ := buildSealed(t, 2) // seg 1, 2 sealed; 3 active
+	f, err := ffs.Create(segPath(dir, 0))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	frame := testFrame(t, "outer", 8)
+	var inner []string
+	ffs.OnNext(simfs.OpWrite, func(string) {
+		mark := len(ffs.Log())
+		_, _, appendErr := s.Append(testFrame(t, "inner", 1))
+		assert.ErrorIs(t, appendErr, ErrConcurrentWrite, "Append")
+		assert.ErrorIs(t, s.Roll(9), ErrConcurrentWrite, "Roll")
+		assert.ErrorIs(t, s.CreateActive(9), ErrConcurrentWrite, "CreateActive")
+		inner = opsSince(ffs, mark)
+
+		assert.NoError(t, s.Register(FileName{Kind: KindSegment, ID: 0}), "Register is not guarded")
+		assert.NoError(t, s.Drop([]uint32{1}), "Drop is not guarded")
+	})
+	off := appendFrame(t, s, frame, 3)
+	assert.Empty(t, inner, "refused calls touch no file")
+	assert.True(t, s.Writable(), "an overlap is a caller bug, not damage")
+	requireReadable(t, s, 3, off, frame)
+	assert.Equal(t, off+int64(len(frame)), diskSize(t, ffs, segPath(dir, 3)))
+
+	_, _, err = s.Append(testFrame(t, "after", 1))
+	require.NoError(t, err, "the guard is released after the call")
+}
+
+// TestStore_ConcurrentAppendsGetDistinctOffsets: 8 goroutines call Append
+// directly, with no lock of their own. Every Append either lands at its own
+// offset or returns ErrConcurrentWrite; none hands out an offset twice, and
+// the file holds exactly the frames that succeeded (ARCHITECTURE §6).
+func TestStore_ConcurrentAppendsGetDistinctOffsets(t *testing.T) {
+	t.Parallel()
+	const goroutines, perGoroutine = 8, 300
+	s, ffs, dir := newTestStore(t)
+	require.NoError(t, s.CreateActive(1))
+
+	type landed struct {
+		off   int64
+		frame []byte
+	}
+	results := make([][]landed, goroutines)
+	var refused atomic.Int64
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Go(func() {
+			<-start
+			for i := range perGoroutine {
+				frame := testFrame(t, fmt.Sprintf("g%d-%d", g, i), i%testMaxValueSize)
+				id, off, err := s.Append(frame)
+				if errors.Is(err, ErrConcurrentWrite) {
+					refused.Add(1)
+					continue
+				}
+				if assert.NoError(t, err) && assert.Equal(t, uint32(1), id) {
+					results[g] = append(results[g], landed{off: off, frame: frame})
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	offsets := make(map[int64]bool)
+	var total int64
+	for _, rs := range results {
+		for _, r := range rs {
+			assert.False(t, offsets[r.off], "offset %d handed out twice", r.off)
+			offsets[r.off] = true
+			total += int64(len(r.frame))
+			requireReadable(t, s, 1, r.off, r.frame)
+		}
+	}
+	t.Logf("appends: %d landed, %d refused", len(offsets), refused.Load())
+	assert.Equal(t, int64(goroutines*perGoroutine), int64(len(offsets))+refused.Load())
+	assert.Equal(t, total, diskSize(t, ffs, segPath(dir, 1)), "the file holds exactly the landed frames")
+	assert.True(t, s.Writable())
+}
 
 // storedFrame is a frame and where the Store put it.
 type storedFrame struct {

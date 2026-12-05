@@ -84,8 +84,7 @@ func TestFault_EveryOpenCallFails(t *testing.T) {
 					}
 					fired++
 					require.Error(t, err, "k=%d: the fault fired, so Open must fail", k)
-					require.ErrorIs(t, err, simfs.ErrInjected, "k=%d", k)
-					require.NotErrorIs(t, err, ErrCorrupt, "k=%d: an I/O error is not corruption", k)
+					requireTranslatedIO(t, err, simfs.ErrInjected, "k=%d", k) // DD 2.3.3.4
 					if _, lerr := fsys.List(testDir); lerr == nil {
 						requireLockFree(t, fsys, testDir) // else Open failed before creating it
 					}

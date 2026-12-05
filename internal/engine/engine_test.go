@@ -258,7 +258,7 @@ func TestEngine_OversizedRecordGetsOwnSegment(t *testing.T) {
 
 func TestEngine_StatsAfterOverwritesAndDeletes(t *testing.T) {
 	e, fsys := openSim(t)
-	assert.Equal(t, Stats{}, e.Stats())
+	assert.Equal(t, Stats{Segments: 1, DataFiles: 1}, e.Stats(), "a fresh engine has only its active segment")
 
 	require.NoError(t, e.Put([]byte("a"), []byte("one")))
 	require.NoError(t, e.Put([]byte("b"), []byte("two")))
@@ -348,9 +348,11 @@ func TestEngine_GetDetectsCorruptIndex(t *testing.T) {
 		{"points into the middle of a record", index.CommandIndex{
 			FileID: entryB.FileID, ValueSize: 4, ValueOffset: entryB.ValueOffset - 2,
 		}, ErrCorrupt},
+		// ARCHITECTURE §8: after Get's last retry the engine error is
+		// ErrCorrupt; the storage error stays in the chain.
 		{"file that never existed", index.CommandIndex{
 			FileID: 99, ValueSize: 4, ValueOffset: entryB.ValueOffset,
-		}, storage.ErrSegmentNotFound},
+		}, ErrCorrupt},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

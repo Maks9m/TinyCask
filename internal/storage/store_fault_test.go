@@ -2,6 +2,7 @@ package storage
 
 import (
 	"io"
+	"math"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -175,21 +176,37 @@ func TestFault_StoreRoll(t *testing.T) {
 		requireReadable(t, s, 1, 0, frame)
 	})
 
-	// DD 2.7.2: cur is sealed (synced) before install. If another Roll wins
-	// the race during that sync, install refuses; cur is then sealed but no
-	// longer the active segment, so the store must refuse writes.
-	t.Run("another roll wins during the seal", func(t *testing.T) {
+	// ARCHITECTURE §6: writeMu makes a second Roll during the seal fail
+	// with ErrConcurrentWrite before it touches anything, so the first Roll
+	// is never raced out of its active segment.
+	t.Run("a second roll during the seal is refused", func(t *testing.T) {
 		t.Parallel()
 		s, ffs, dir := newTestStore(t)
 		require.NoError(t, s.CreateActive(1))
-		ffs.OnNext(simfs.OpSync, func(string) { assert.NoError(t, s.Roll(3)) })
+		ffs.OnNext(simfs.OpSync, func(string) { assert.ErrorIs(t, s.Roll(3), ErrConcurrentWrite) })
 
-		err := s.Roll(2)
-		require.ErrorIs(t, err, ErrSegmentOrder)
-		require.ErrorIs(t, err, ErrSegmentDamaged)
+		require.NoError(t, s.Roll(2))
 		id, _, _ := s.Active()
-		assert.Equal(t, uint32(3), id, "the winner stays active")
-		assert.Equal(t, []string{SegmentName(1), SegmentName(3)}, listDir(t, ffs, dir), "the losing next segment is removed")
+		assert.Equal(t, uint32(2), id)
+		assert.Equal(t, []string{SegmentName(1), SegmentName(2)}, listDir(t, ffs, dir), "the refused roll created nothing")
+		assert.True(t, s.Writable())
+	})
+
+	// DD 2.1, Storage item 7: no ID above math.MaxUint32, so the Store
+	// refuses writes and the segment stays active and readable.
+	t.Run("no file ID is left", func(t *testing.T) {
+		t.Parallel()
+		s, ffs, dir := newTestStore(t)
+		require.NoError(t, s.CreateActive(math.MaxUint32))
+		frame := testFrame(t, "last", 3)
+		appendFrame(t, s, frame, math.MaxUint32)
+
+		err := s.Roll(0) // the caller's next ID wrapped; Roll checks the active ID first
+		require.ErrorIs(t, err, ErrIDsExhausted)
+		require.ErrorIs(t, err, ErrSegmentDamaged)
+		assert.False(t, s.Writable())
+		assert.Equal(t, []string{SegmentName(math.MaxUint32)}, listDir(t, ffs, dir))
+		requireReadable(t, s, math.MaxUint32, 0, frame)
 		requireDamaged(t, s, ffs)
 	})
 

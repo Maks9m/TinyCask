@@ -24,8 +24,10 @@ func TestFault_FailedAppendIsRolledBack(t *testing.T) {
 		partial int // bytes the failed write applies
 		wantErr error
 	}{
-		{"write error", simfs.ErrInjected, 0, simfs.ErrInjected},
-		{"short write", simfs.ErrInjected, 10, simfs.ErrInjected},
+		// Rolled back and still writable: ErrCorrupt is the catch-all for an
+		// I/O error no row names (DD 2.3.3.4).
+		{"write error", simfs.ErrInjected, 0, ErrCorrupt},
+		{"short write", simfs.ErrInjected, 10, ErrCorrupt},
 		{"no space after a partial write", vfs.ErrNoSpace, 5, ErrNoSpace},
 	}
 	for _, tc := range tests {
@@ -36,11 +38,14 @@ func TestFault_FailedAppendIsRolledBack(t *testing.T) {
 			statsBefore := e.Stats()
 
 			fsys.FailNthPartial(simfs.OpWrite, 1, tc.err, tc.partial)
-			require.ErrorIs(t, e.Put([]byte("new"), []byte("v2")), tc.wantErr)
+			err := e.Put([]byte("new"), []byte("v2"))
+			require.ErrorIs(t, err, tc.err, "the cause stays in the chain")
+			requireOnlyEngineError(t, err, tc.wantErr)
 
 			assert.Equal(t, sizeBefore, totalFileSize(t, fsys, testDir), "partial bytes must be truncated away")
 			assert.Equal(t, statsBefore, e.Stats(), "KeyDir and counters must be unchanged")
-			_, err := e.Get([]byte("new"))
+			checkReadOnlyOwner(t, e)
+			_, err = e.Get([]byte("new"))
 			require.ErrorIs(t, err, ErrKeyNotFound)
 
 			// The engine stays writable and the next record lands where the failed one would have.
@@ -58,10 +63,11 @@ func TestFault_FailedTombstoneKeepsKey(t *testing.T) {
 	statsBefore := e.Stats()
 
 	fsys.FailNthPartial(simfs.OpWrite, 1, simfs.ErrInjected, 3)
-	require.ErrorIs(t, e.Delete([]byte("k")), simfs.ErrInjected)
+	requireTranslatedIO(t, e.Delete([]byte("k")), simfs.ErrInjected)
 
 	assertValue(t, e, "k", "v")
 	assert.Equal(t, statsBefore, e.Stats())
+	checkReadOnlyOwner(t, e)
 	require.NoError(t, e.Delete([]byte("k")))
 }
 
@@ -77,6 +83,7 @@ func TestFault_FailedTruncateMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, err, simfs.ErrInjected)
 
 	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	require.ErrorIs(t, e.Put([]byte("x"), []byte("y")), ErrReadOnly)
 	require.ErrorIs(t, e.Delete([]byte("k")), ErrReadOnly)
 	require.ErrorIs(t, e.Delete([]byte("absent")), ErrReadOnly, "read-only wins over not-found")
@@ -95,6 +102,7 @@ func TestFault_FailedRollSyncMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, e.Put([]byte("roll"), []byte("v")), ErrReadOnly)
 
 	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	assert.Equal(t, []string{storage.SegmentName(1)}, dataFiles(t, fsys, testDir),
 		"no new segment after a failed seal")
 	_, err := e.Get([]byte("roll"))
@@ -110,9 +118,10 @@ func TestFault_FailedRollCreateKeepsEngineWritable(t *testing.T) {
 	statsBefore := e.Stats()
 
 	fsys.FailNth(simfs.OpCreate, 1, nil)
-	require.ErrorIs(t, e.Put([]byte("roll"), []byte("v")), simfs.ErrInjected)
+	requireTranslatedIO(t, e.Put([]byte("roll"), []byte("v")), simfs.ErrInjected)
 
 	assert.False(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	assert.Equal(t, statsBefore, e.Stats())
 
 	require.NoError(t, e.Put([]byte("roll"), []byte("v")))
@@ -128,18 +137,23 @@ func TestFault_FailedRollSyncDirMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, e.Put([]byte("roll"), []byte("v")), ErrReadOnly)
 
 	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	_, err := e.Get([]byte("roll"))
 	require.ErrorIs(t, err, ErrKeyNotFound)
 }
 
-func TestFault_ReadErrorIsReturned(t *testing.T) {
+// TestFault_ReadErrorIsTranslated (DD 2.3.3.4): a read I/O error leaves Get
+// as ErrCorrupt with the cause in the chain, and changes nothing.
+func TestFault_ReadErrorIsTranslated(t *testing.T) {
 	e, fsys := openSim(t)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))
 
 	fsys.FailNth(simfs.OpReadAt, 1, nil)
 	_, err := e.Get([]byte("k"))
-	require.ErrorIs(t, err, simfs.ErrInjected)
-	require.NotErrorIs(t, err, ErrCorrupt, "an I/O error is not corruption")
+	requireTranslatedIO(t, err, simfs.ErrInjected)
+	requireOnlyEngineError(t, err, ErrCorrupt)
+	assert.False(t, e.Stats().ReadOnly, "a failed read does not damage the store")
+	checkReadOnlyOwner(t, e)
 
 	assertValue(t, e, "k", "v")
 }
@@ -150,8 +164,8 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 		op      simfs.Op
 		wantErr error
 	}{
-		{"list", simfs.OpList, simfs.ErrInjected},
-		{"create first segment", simfs.OpCreate, simfs.ErrInjected},
+		{"list", simfs.OpList, ErrCorrupt}, // catch-all, DD 2.3.3.4
+		{"create first segment", simfs.OpCreate, ErrCorrupt},
 		{"sync directory", simfs.OpSyncDir, ErrReadOnly},
 	}
 	for _, tc := range tests {
@@ -163,8 +177,8 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 			fsys.FailNth(tc.op, 1, nil)
 
 			_, err := Open(fsys, testDir, testOptions(limits{}))
-			require.ErrorIs(t, err, tc.wantErr)
 			require.ErrorIs(t, err, simfs.ErrInjected)
+			requireOnlyEngineError(t, err, tc.wantErr)
 
 			requireLockFree(t, fsys, testDir)
 		})
@@ -181,7 +195,7 @@ func TestFault_RegisterSyncFails(t *testing.T) {
 
 	fsys.FailNth(simfs.OpSync, 1, nil) // no torn tail: the first sync is Register's
 	_, err := Open(fsys, testDir, testOptions(limits{}))
-	require.ErrorIs(t, err, simfs.ErrInjected)
+	requireTranslatedIO(t, err, simfs.ErrInjected)
 	requireLockFree(t, fsys, testDir)
 	assert.Equal(t, before, snapshot(t, fsys, testDir))
 
@@ -197,7 +211,7 @@ func TestFault_CreateDirectory(t *testing.T) {
 			fsys.FailNth(op, 1, nil)
 
 			_, err := Open(fsys, testDir, testOptions(limits{}))
-			require.ErrorIs(t, err, simfs.ErrInjected)
+			requireTranslatedIO(t, err, simfs.ErrInjected)
 			names, err := fsys.List(testDir)
 			if !errors.Is(err, fs.ErrNotExist) {
 				require.NoError(t, err)
@@ -219,6 +233,9 @@ func TestFault_CloseSyncFailure(t *testing.T) {
 	fsys.FailNth(simfs.OpSync, 1, nil)
 	err = e.Close()
 	require.ErrorIs(t, err, simfs.ErrInjected)
+	require.ErrorIs(t, err, ErrReadOnly, "DD 2.7.3: a failed fsync is fatal for writes")
+	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 
 	requireLockFree(t, fsys, testDir)
 	require.NoError(t, e.Close(), "a second Close is a no-op even after a failed one")
@@ -269,6 +286,7 @@ func tornPut(tb testing.TB, fsys *simfs.SimFS, opts Options, at int64) (*history
 	want := statsBefore
 	want.ReadOnly = true
 	assert.Equal(tb, want, e.Stats(), "KeyDir and counters must be unchanged")
+	checkReadOnlyOwner(tb, e)
 	require.ErrorIs(tb, e.Put([]byte("after"), []byte("crash")), ErrReadOnly)
 	require.Error(tb, e.Close(), "every handle died in the crash")
 	return h, statsBefore

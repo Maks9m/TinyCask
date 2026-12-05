@@ -247,7 +247,7 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 | writer `sync.Mutex` | `engine` | a commit batch (appends + sync + matching KeyDir updates), roll, compaction start | yes (append, batch sync) |
 | `KeyDir.mu` `sync.RWMutex` | `index` | the map | **never** |
 | `Store.mu` `sync.RWMutex` | `storage` | the file set (ID → open file) | read lock: yes, for the `pread`; write lock: only for map changes |
-| `Store.writeMu` `sync.Mutex` | `storage` | the single-writer contract of `Append`/`CreateActive`/`Roll`/`Register`/`Drop` | yes |
+| `Store.writeMu` `sync.Mutex` | `storage` | the single-writer contract of the active-file calls `Append`/`CreateActive`/`Roll`. `Register` and `Drop` are not under it: the compactor calls them without the writer lock (§5.5), and they never touch the active file, only sealed files and the file map (under `Store.mu`) | yes |
 
 - **Lock order: writer → KeyDir → Store.** Never acquire in the reverse direction. Never call into the engine while holding `KeyDir.mu`. `queueMu` is a leaf: held only to push or pop, never while taking another lock.
 - `Store.writeMu` is taken with `TryLock`: if a second caller overlaps, the call returns `storage.ErrConcurrentWrite` instead of silently handing out duplicate offsets. The engine's writer lock means this never happens in correct code; tests prove the guard fires.
@@ -290,8 +290,9 @@ Appends are one unbuffered `Write` per record, so an acknowledged write always s
      | `vfs.ErrNoSpace` | `ErrNoSpace` |
      | `vfs.ErrLocked` | `ErrLocked` |
      | `storage.ErrCorrupt`, `ErrBadFileName`, `ErrFileNotFound` (after Get's last retry) | `ErrCorrupt` |
+     | any other lower-layer error (for example a plain I/O error of a rolled-back write or a read) | `ErrCorrupt` |
 
-  The original error stays in the chain (`fmt.Errorf("%w: %w", ...)`).
+  An error that already is an engine error passes through unchanged. The last row is the catch-all of DD 2.3.3.4: no lower-layer error leaves the engine on its own. The original error stays in the chain (`fmt.Errorf("%w: %w", ...)`).
 - Precedence inside an operation: DD 2.3.3.2.
 - Each exported engine method's doc comment lists the errors it can return. A table test (operation × injected lower-layer failure → expected engine error) enforces the list and catches the next untranslated error.
 - Wrap with `fmt.Errorf("context: %w", err)`; compare with `errors.Is`/`errors.As`, never by string.
