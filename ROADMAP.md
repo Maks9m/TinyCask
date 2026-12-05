@@ -33,12 +33,13 @@ Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, deci
 | G4 | Names, references, tooling, first properties | midterm E, §5, §8, §11 | 2.5 | `make mutate` ≥ 90%, fuzzers in CI |
 | G5 | Compactor | T3.1, T3.2 | 3.5 | Space reclaimed; crash at every merge step is safe |
 | G6 | Hint files, auto trigger, core-size checkpoint | T3.3 + extension | 3 | Fast startup from hints; LOC counted |
+| G6b | Incremental compaction (third extension) | DD v1.3 | 5 | Bounded steps reclaim garbage without rewriting cold files; core ≥ 3,000 |
 | G7 | RESP server and binary | T3.4, T3.5, T3.6 | 3.5 | `redis-cli` and `redis-benchmark` work |
 | G8 | Proof: model and properties, coverage, fuzz | T4.1, T4.4 | 3 | Property 1 with both crash kinds passes 2,000 iterations |
 | G9 | Benchmarks, report, release | T4.2, T4.3, T4.5 | 3 | `BENCHMARKS.md`, README, tag `v0.1.0` |
 | G10 | Pre-final self-review | midterm priority 5 | 2.5 | Own sabotage round and mutation survivors reviewed |
 
-Total: about 30 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G8 → G9 → G10. G4 can run any time after G3, and G7 any time after G5.
+Total: about 35 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G6b → G8 → G9 → G10. G4 can run any time after G3, and G7 any time after G5.
 
 **Before G1 (5 minutes, by hand):**
 - `brew install cloc`;
@@ -255,6 +256,92 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
     - If the projection is below 3,000, **stop and ask the user** to pick a third extension (candidates: incremental compaction, `MSET` batches, TTL). It then gets its own group G6b, and the DD needs an update.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Hint|AutoCompact|Stats' ./internal/storage/ ./internal/compactor/ ./internal/engine/ && go test -run '^$' -fuzz FuzzDecodeHint -fuzztime 30s ./internal/storage/ && cloc --quiet --include-lang=Go --fullpath --not-match-f='(_test\.go|/doc\.go|internal/engine/(options|errors)\.go)$' internal/storage internal/index internal/engine internal/compactor`
 
+## G6b — Incremental compaction, the third extension (5 h, two sessions)
+- [ ] Done
+- **Branch:** `feature/incremental-compaction`
+- **Goal:** DD v1.3. Compaction runs in bounded steps, each over a window of adjacent sealed files chosen by reclaimable bytes. An output takes its window's place in replay order and is named by its interval (`compact_<Lo>_<Hi>_<ID>.data`). Hint files move to v2 (entry `Type`, interval in the header). This takes the core past 3,000 lines (DD 4.4).
+- **Read first:** DD 2.1 (KeyDir note; Storage items 4, 5, 7, 8), 2.2.2, 2.4.2–2.4.7, all of 2.5 (including 2.5.8), 2.6, 2.8, 3.3 scenario 2, 3.4 properties 7, 9 and 10, and section 7; ARCHITECTURE §3–§6, §10, §12, §14, §15.
+- **Files/Packages Touched:**
+  - `ARCHITECTURE.md` (part A).
+  - `internal/storage/`: `names.go`, `hint.go`, `hint_read.go`, `store.go`, `compact.go`, tests, `testdata/hint_v2.hex`, `FuzzDecodeHint`.
+  - `internal/index/`: `UpdateIfBatch` with an exact-match condition, tests.
+  - `internal/compactor/`: window job, tombstone rule, tests.
+  - `internal/engine/`: `recovery.go`, `recovery_hint.go`, `compact.go`, new `window.go` (selection policy), per-file counters, `options.go`, `stats.go`, tests.
+- **Dependencies:** G6.
+- **Session split:** parts A–D in the first session; then "Continue group G6b from part E".
+- **Parts and Acceptance Criteria:**
+  - **A. Architecture first** (you confirm each edit):
+    - Update ARCHITECTURE:
+      - §3.2: hint v2.
+      - §3.3: names with an interval.
+      - §3.4: glossary terms *interval*, *window*, *clean predecessors*, *file counters*.
+      - §4: per-file `Size`/`Live`/`Tomb` next to `liveBytes`.
+      - §5.4: plan by intervals; one hint per surviving output.
+      - §5.5: both modes; step 1 with no roll for a step; the tombstone rule; the exact-match swap; window selection.
+      - §6: counters; the Store orders files by interval, and an output's ID may exceed the active segment's.
+      - §10: `CompactStep`.
+      - §12: `-compact-max-bytes`.
+      - §14: incremental compaction moves into scope; kept tombstones become an accepted limitation.
+      - §15: three decisions:
+        - the interval goes in the file name, not in a manifest or the hint;
+        - in-place placement, not top placement;
+        - an exact-match swap.
+    - Propose, for you to apply, the `CLAUDE.md` changes:
+      - invariant 4: records are ordered by (interval, offset);
+      - invariant 6: supersede by interval containment, plus the window and tombstone rules;
+      - the Prohibited list: incremental compaction is no longer out of scope.
+  - **B. Names and intervals:**
+    - `storage.FileName` carries `Lo`/`Hi` for compaction files, with one `Interval()` helper used everywhere.
+    - `ParseFileName` parses `compact_<Lo>_<Hi>_<ID>.{data,tmp,hint,hint.tmp}`.
+    - Names that break `Lo ≤ Hi < ID`, and the old `compact_<ID>.*` names, give `ErrBadFileName`.
+    - Round-trip and malformed-name tables.
+  - **C. Hint v2:**
+    - Format: a 32-byte header with the interval; entries of 29 bytes plus the key, with `Type`.
+    - A new golden `testdata/hint_v2.hex`, computed independently of the Go code.
+    - `hint_v1.hex` and its golden test are removed: DD v1.3 retires the v1 format; the file is not regenerated.
+    - Trust rules added: `Type`, tombstone `ValSize`, an interval that differs from the file name, and the v1 magic.
+    - `FuzzDecodeHint` is updated.
+  - **D. Recovery by intervals (DD 2.4.2–2.4.7):**
+    - Supersede by containment in an output with a higher ID; for equal intervals the higher ID wins.
+    - A partial overlap fails with `ErrCorrupt` before any disk change.
+    - Leftover inputs after any subset of deletions are removed.
+    - Replay is by interval; the torn-tail rule uses replay position.
+    - The next ID is one above every number in any file name.
+    - Every surviving output uses its own hint.
+    - Per-file counters are rebuilt from scans and from hints, tombstones included.
+    - One table row per rule. Existing recovery and crash tests move to the new names.
+  - **E. Store, counters and swap:**
+    - The Store lists sealed files in replay order and accepts an output whose ID exceeds the active segment's.
+    - Per-file `Size`/`Live`/`Tomb` change wherever KeyDir changes: commit path, replay, swap.
+    - A test recomputes the counters from disk after random histories.
+    - `UpdateIfBatch` swaps only on an exact `(FileID, ValueOffset)` match.
+    - A deterministic test: a `Put` during a step, while the active ID is below `M`, wins over the copy.
+  - **F. Compactor on a window (DD 2.5.1–2.5.7):**
+    - The job takes a window and the clean-predecessors flag.
+    - The tombstone rule of DD 2.5.2.
+    - An empty output is still committed.
+    - Hint entries carry their `Type`.
+    - A full merge is a roll plus every sealed file.
+    - Tests:
+      - a middle window keeps the tombstones of keys with older stale PUTs, and no key comes back after reopen;
+      - with clean predecessors those tombstones are dropped;
+      - files outside the window are byte-for-byte unchanged.
+  - **G. Policy, API and trigger (DD 2.5.8):**
+    - `selectWindow` is a pure function over per-file `(Size, Live, Tomb)`.
+    - Its table test covers the budget, the ratio, clean predecessors, a single big file, ties, and no admissible window.
+    - `Engine.CompactStep(ctx) (bool, error)`; `Compact` stays a full merge.
+    - Option `CompactMaxBytes`, default 256 MiB.
+    - The trigger runs steps while the condition holds and a window qualifies.
+    - `Stats.Compactions` counts both kinds.
+  - **H. Proof:**
+    - Property 9: any window, both restart kinds, a crash at a random point, including between deletions.
+    - Property 10: optimality, termination, write amplification ≤ (1−r)/r, and files without garbage are never rewritten.
+    - Property 7 with several outputs that contain tombstones.
+    - The G5 crash sweep also runs a step on a middle window, in all three restart modes.
+    - The DD 3.6 rows for Storage item 8, 2.4.2, 2.5.2, 2.5.5 and 2.5.8 name real tests (that table edit is part of this group).
+  - **I. Core-size count:** the DD 4.4 command, reported against 3,000.
+- **Verification Command:** `make check && go test -race -count=1 -run 'Interval|Window|Incremental|Hint|Recover|Compact|Property' ./internal/storage/ ./internal/index/ ./internal/compactor/ ./internal/engine/ && go test -run '^$' -fuzz FuzzDecodeHint -fuzztime 30s ./internal/storage/ && cloc --quiet --include-lang=Go --fullpath --not-match-f='(_test\.go|/doc\.go|internal/engine/(options|errors)\.go)$' internal/storage internal/index internal/engine internal/compactor`
+
 ## G7 — RESP server and the `tinycask` binary (3.5 h)
 - [ ] Done
 - **Branch:** `feature/resp-server`
@@ -293,7 +380,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Goal:** Evidence that the DD's guarantees hold for any input the generators produce, plus the coverage and fault-point targets. Replaces T4.1 and T4.4.
 - **Read first:** DD 2.7.1, 3.3, 3.4 (properties 1, 4, 8), 3.5, 3.6; ARCHITECTURE §13.
 - **Files/Packages Touched:** test files across `internal/` (`model_test.go`, property tests); `docs/design-doc.md` section 3.6 only (the traceability table; the hook will ask you); production code only to fix defects found, each with a regression test.
-- **Dependencies:** G6.
+- **Dependencies:** G6b (property 1 covers compaction steps as well as `Compact`).
 - **Parts and Acceptance Criteria:**
   - **A. Property 1 (engine model):**
     - The generator covers all three sync policies; values from empty to larger than a segment (and above 1 MiB under raised limits); live and absent deletes; rolls; tears and quota cuts at random bytes; I/O errors; ticks; `Compact`; and limit changes between runs.
@@ -323,6 +410,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
     - `BenchmarkGet`, `BenchmarkPut`, `BenchmarkMixed` (80/15/5) and `BenchmarkMixedDuringCompaction` (about 200 MB), on `OSFS` with 16-byte keys and 256-byte values.
     - Each uses `b.RunParallel` and reports `p99-ns/op` and `ops/s`.
     - Plus `BenchmarkPutAlways` with group commit on and off, `BenchmarkOpen` for 1M keys with and without hints, and the 1M-key memory measurement.
+    - Plus `BenchmarkCompactStepVsFull` (DD 4.1, "Інкрементальне злиття"): bytes written per byte reclaimed, peak extra disk, and P99 during the merge, for steps and for one full merge on the same data.
     - Nothing asserts on timing. `make bench` runs them; today it runs nothing.
   - **B. End to end:**
     - `scripts/bench.sh` runs `redis-benchmark` with 50 clients: GET only, SET only, the mixed run, and the mixed run during `COMPACT`.
