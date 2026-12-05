@@ -55,6 +55,12 @@ type Options struct {
 	afterDeleteCheck func()
 	// afterLookup runs in Get between the KeyDir lookup and the read.
 	afterLookup func()
+	// afterCopy runs in a compaction once every live record is copied,
+	// before the output is synced; no engine lock is held.
+	afterCopy func()
+	// afterSwap runs in a compaction after the KeyDir swap, before the
+	// inputs are dropped; no engine lock is held.
+	afterSwap func()
 }
 
 // withDefaults fills zero fields and rejects impossible values.
@@ -93,7 +99,8 @@ func (o Options) withDefaults() (Options, error) {
 	if o.newTicker == nil {
 		o.newTicker = realTicker
 	}
-	for _, hook := range []*func(){&o.afterTick, &o.afterAppend, &o.afterDeleteCheck, &o.afterLookup} {
+	hooks := []*func(){&o.afterTick, &o.afterAppend, &o.afterDeleteCheck, &o.afterLookup, &o.afterCopy, &o.afterSwap}
+	for _, hook := range hooks {
 		if *hook == nil {
 			*hook = func() {}
 		}

@@ -212,7 +212,7 @@ type Entry struct {           // до v1.2 називалася CommandIndex; п
 1. **Невдалий `fsync` запису** (`sync=always`): запит отримує `ErrReadOnly` (з причиною всередині), Engine переходить у read-only. Результат запису **невідомий**: KeyDir не оновлено, тож `GET` у цьому запуску повертає попереднє значення, а після рестарту може з'явитися нове (кадр міг потрапити на диск). Сервер відповідає `-ERR read_only`.
 2. **Пріоритет помилок:** коли підходять кілька, повертається перша за порядком: `ErrClosed` → некоректний аргумент (`ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`) → `ErrReadOnly` → `ErrKeyNotFound`. Отже `DEL` відсутнього ключа на read-only базі повертає `-ERR read_only`.
 3. **Два збої одночасно:** якщо операція залишила сховище в стані «записи відхиляються», вона повертає `ErrReadOnly` (з початковою причиною всередині), навіть якщо першою причиною був брак місця. `ErrNoSpace` повертається лише тоді, коли запис відкочено і Engine лишається доступним для запису.
-4. **Межа шарів:** кожна помилка, що виходить з Engine, є однією з помилок Engine (`ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning`) або некоректними параметрами `Open`; помилка нижчого шару зберігається в ланцюжку.
+4. **Межа шарів:** кожна помилка, що виходить з Engine, є однією з помилок Engine (`ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning`) або некоректними параметрами `Open`; помилка нижчого шару зберігається в ланцюжку. Єдиний виняток — злиття, перерване контекстом виклику: `Compact` повертає помилку цього контексту (`context.Canceled` або `context.DeadlineExceeded`, обгорнуту), бо скасування не є збоєм сховища і не повинно виглядати як `ErrCorrupt`; злиття, зупинене через `Close`, повертає `ErrClosed`.
 
 ### 2.4. Алгоритм відновлення (Crash Recovery)
 
@@ -474,12 +474,13 @@ Seed кожного запуску в CI випадковий і виводит�
 | 2.3.1.4, 2.7 (групова фіксація) | заплановано: властивість 8 |
 | 2.3.1.7 (відкат невдалого запису) | `TestFault_FailedAppendIsRolledBack`, `TestFault_NoSpace` |
 | 2.3.2.4 (`GET` перевіряє CRC) | заплановано: спотворений байт збереженого значення |
-| 2.3.2.5 (повтор після видалення файлу) | заплановано разом зі злиттям |
+| 2.3.2.5 (повтор після видалення файлу) | `TestGetDuringCompact_RetriesAfterDrop`, `TestStore_CompactScannerStopsAfterDrop` |
 | 2.3.3.2–2.3.3.4 (пріоритет і трансляція помилок) | заплановано: табличний тест (операція × збій нижчого шару → помилка Engine) |
 | 2.4.2 (заміщення результатом злиття) | `TestRecover_SupersedeRule` |
 | 2.4.4 (класифікація зупину) | `TestRecover_CorruptLowerFileFailsOpen`, `TestCrash_PartialWrite`; заплановано: сценарій 5, властивості 3 і 6 |
 | 2.4.5, 2.7.2 (відновлені файли синхронізовано) | заплановано: сценарій 4 |
-| 2.5 (злиття) | заплановано: сценарій 2 |
+| 2.5 (злиття) | `TestCompact_MergesEverySealedFile`, `TestCompactor_CopiesOnlyExactlyLiveRecords`, `TestCompactor_SwapsInBatchesOfAtMost1024`, `TestCompact_WritesDuringCopyWin`, `TestCompact_WritesAfterSwapWin`, `TestCompact_StressMatchesModel`, `TestCompact_SecondReturnsRunning`, `TestCompact_CancelStopsMerge`, `TestCompact_CloseStopsMerge`, `TestCrash_InterruptedCompaction` (сценарій 2); заплановано: hint-файл (2.5.4) |
+| 2.5.3, 2.5.7, 2.7.3 (порядок і збої злиття) | `TestCompact_StepOrder`, `TestStore_CompactOutputCommitOrder`, `TestFault_Compact`, `TestFault_CompactOutput`, `TestFault_CompactNoSpace` |
 | 2.7 (політики `sync`) | `TestSync_AlwaysFailedSyncMakesReadOnly`, `TestSync_NeverSyncsOnlyOnRollAndClose`, `TestSync_IntervalBoundsPowerLoss`, `TestCrash_PowerLoss` |
 
 ---
@@ -595,7 +596,7 @@ $$\text{RAMUsage} \approx N \times (\text{Len}(\text{Key}) + 48\text{ bytes})$$
 **Рішення, які v1.1 залишала відкритими**
 
 * Результат запису з невдалим `fsync` — невідомий; відповідь `-ERR read_only` (2.3.3.1).
-* Пріоритет помилок і поведінка при двох збоях одночасно (2.3.3.2, 2.3.3.3); кожна помилка на межі Engine — помилка Engine (2.3.3.4).
+* Пріоритет помилок і поведінка при двох збоях одночасно (2.3.3.2, 2.3.3.3); кожна помилка на межі Engine — помилка Engine, крім помилки контексту виклику `Compact` (2.3.3.4).
 * Невдалий `fsync` чи синхронізація каталогу під час злиття переводить Engine у read-only; інші збої злиття — ні (2.5.7, 2.7.3).
 * Вичерпання ID файлів (2.1, Storage п. 7); сторонні та некоректні імена в каталозі (2.1, Storage п. 5).
 * Батьківський каталог синхронізується після створення каталогу даних (2.4.1, 2.7.2).

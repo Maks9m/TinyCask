@@ -36,6 +36,8 @@ type Engine struct {
 	// closed is one-way and set under mu. Read-only has no engine flag: it
 	// is the store's state, read through Store.Writable (ARCHITECTURE §6).
 	closed atomic.Bool
+	// closeOnce runs Close's body once; concurrent callers wait for it.
+	closeOnce sync.Once
 
 	// liveBytes: size of records KeyDir points at; only applyLocked changes it.
 	// diskBytes: size of all data files (changes with appends). Written under mu.
@@ -47,15 +49,25 @@ type Engine struct {
 	bgCancel context.CancelFunc
 	bg       sync.WaitGroup
 
+	// compacting is the single-flight flag of Compact (ARCHITECTURE §5.5).
+	compacting atomic.Bool
+	// compactions counts running merges so Close can wait for them. Add
+	// happens under mu while closed is false, so never after Close's Wait.
+	compactions sync.WaitGroup
+
 	// queueMu guards the commit queue (ARCHITECTURE §5.1). A leaf: held
 	// only to push or pop, never while taking another lock.
 	queueMu sync.Mutex
 	queue   []*request
 
 	// mu is the writer lock (DD 2.3.1.5): a commit batch (appends, its fsync
-	// and the matching KeyDir updates), rolls, Close. Order: mu → KeyDir →
-	// Store (DD 2.6).
+	// and the matching KeyDir updates), rolls, the start of a compaction,
+	// Close. Order: mu → KeyDir → Store (DD 2.6).
 	mu sync.Mutex
+	// stopCompaction cancels the running merge; nil when none runs. Guarded
+	// by mu, so Close cancels it in the same critical section that sets
+	// closed (ARCHITECTURE §5.7 step 1).
+	stopCompaction context.CancelFunc
 }
 
 // Open opens the engine on dir (created if needed): takes LOCK, replays data
@@ -213,25 +225,54 @@ func (e *Engine) Delete(key []byte) error {
 
 // Close stops background work, syncs, closes files and releases LOCK
 // (ARCHITECTURE §5.7). Requests still queued, or arriving later, get
-// ErrClosed from their leader. Idempotent; the engine is closed even on
+// ErrClosed from their leader. Idempotent: a later or concurrent call waits
+// for the first to finish, then returns nil. The engine is closed even on
 // error, and other methods then return ErrClosed.
 //
 // Errors: ErrReadOnly if the final fsync failed (writes since the last sync
 // may be lost on power loss); ErrCorrupt wrapping a close or unlock I/O
 // error (DD 2.3.3.4).
 func (e *Engine) Close() error {
-	// Before taking mu: a background sync may be waiting for it.
-	e.stopBackground()
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed.Swap(true) {
+	var err error
+	first := false
+	// Once.Do blocks concurrent callers until the first call returns, so
+	// none of them returns while LOCK is still held.
+	e.closeOnce.Do(func() {
+		first = true
+		err = e.close()
+	})
+	if !first {
 		return nil
 	}
+	return err
+}
+
+// close is the one run of Close.
+func (e *Engine) close() error {
+	// Before taking mu: a background sync may be waiting for it.
+	e.stopBackground()
+	e.markClosed()
+	// Without mu: a stopping merge takes it to finish. No new merge can
+	// start, since beginCompaction checks closed under mu.
+	e.compactions.Wait()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	var serr error
 	if err := e.store.Close(); err != nil {
 		serr = e.translateWrite(fmt.Errorf("engine: close: %w", err))
 	}
 	return errors.Join(serr, translate(e.releaseLock()))
+}
+
+// markClosed sets closed under the writer lock, so a commit leader or a
+// starting compaction sees it, and cancels a running merge.
+func (e *Engine) markClosed() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopCompaction != nil {
+		e.stopCompaction()
+	}
+	e.closed.Store(true)
 }
 
 // checkKey rejects only an empty key: Get and Delete must reach records of
