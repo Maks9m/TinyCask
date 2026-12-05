@@ -257,7 +257,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Hint|AutoCompact|Stats' ./internal/storage/ ./internal/compactor/ ./internal/engine/ && go test -run '^$' -fuzz FuzzDecodeHint -fuzztime 30s ./internal/storage/ && cloc --quiet --include-lang=Go --fullpath --not-match-f='(_test\.go|/doc\.go|internal/engine/(options|errors)\.go)$' internal/storage internal/index internal/engine internal/compactor`
 
 ## G6b — Incremental compaction, the third extension (5 h, two sessions)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/incremental-compaction`
 - **Goal:** DD v1.3. Compaction runs in bounded steps, each over a window of adjacent sealed files chosen by reclaimable bytes. An output takes its window's place in replay order and is named by its interval (`compact_<Lo>_<Hi>_<ID>.data`). Hint files move to v2 (entry `Type`, interval in the header). This takes the core past 3,000 lines (DD 4.4).
 - **Read first:** DD 2.1 (KeyDir note; Storage items 4, 5, 7, 8), 2.2.2, 2.4.2–2.4.7, all of 2.5 (including 2.5.8), 2.6, 2.8, 3.3 scenario 2, 3.4 properties 7, 9 and 10, and section 7; ARCHITECTURE §3–§6, §10, §12, §14, §15.
