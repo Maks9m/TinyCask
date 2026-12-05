@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,18 +16,26 @@ import (
 // most one active segment (takes appends) plus read-only sealed files.
 //
 // Concurrency (ARCHITECTURE §6):
-//   - Append, CreateActive, Roll, Close: caller serializes (engine writer
-//     lock). Store.mu protects only the set, not append order.
-//   - ReadAt, Register, Drop, SyncActive, Active, DiskBytes: safe concurrently
-//     with everything except Close.
+//   - Append, CreateActive, Roll: one at a time (the engine's writer lock).
+//     writeMu enforces it: an overlapping call returns ErrConcurrentWrite
+//     instead of handing out a duplicate offset.
+//   - ReadAt, Register, Drop, SyncActive, Active, DiskBytes, FileCounts,
+//     Writable: safe concurrently with every method. A ReadAt racing Close
+//     returns its bytes or ErrStoreClosed, never a read on a closed file.
 //
-// After an unrecoverable append or failed fsync the Store is damaged: writes
-// fail with ErrSegmentDamaged (invariant 8); reads still work.
+// After a failed truncate, a failed fsync of a file or the directory, or
+// running out of IDs, the Store is damaged: it refuses writes for good with
+// ErrSegmentDamaged (DD 2.3.1.7, DD 2.7.3); reads still work. Writable is the
+// one place that state is read (ARCHITECTURE §6, "Read-only has one owner").
 type Store struct {
 	fsys vfs.FS
 	dir  string
 
 	damaged atomic.Bool // one-way
+
+	// writeMu serializes Append, CreateActive and Roll. Taken with TryLock
+	// and held across their I/O.
+	writeMu sync.Mutex
 
 	// mu protects the set. RLock is held across ReadAt so a file can't be
 	// closed under a reader; Lock only while editing the map, never during I/O.
@@ -34,6 +43,8 @@ type Store struct {
 	segs   map[uint32]*segment
 	active *segment // also in segs; nil until CreateActive
 	closed bool
+	// finalSegments and finalFiles are FileCounts at Close.
+	finalSegments, finalFiles int
 }
 
 // NewStore returns an empty Store for dir without touching any files.
@@ -49,17 +60,22 @@ func NewStore(fsys vfs.FS, dir string) *Store {
 // directory. id must be above every file in the set and the file must not
 // exist. A failed directory sync damages the Store.
 func (s *Store) CreateActive(id uint32) error {
-	if err := s.writable(); err != nil {
+	unlock, err := s.lockWrite()
+	if err != nil {
 		return err
 	}
-	if err := s.checkAdd(id, addActive, nil); err != nil {
+	defer unlock()
+	if err = s.writable(); err != nil {
+		return err
+	}
+	if err = s.checkAdd(id, addActive, nil); err != nil {
 		return err
 	}
 	seg, err := createSegment(s.fsys, s.dir, FileName{Kind: KindSegment, ID: id})
 	if err != nil {
 		return err
 	}
-	if err := s.install(seg, addActive, nil); err != nil {
+	if err = s.install(seg, addActive, nil); err != nil {
 		return errors.Join(err, s.discard(seg))
 	}
 	return s.syncDir()
@@ -92,11 +108,17 @@ func (s *Store) Register(name FileName) error {
 }
 
 // Append writes an encoded record to the active segment with one Write and
-// returns where it landed. Caller serializes (see Store).
+// returns where it landed. An overlapping Append, CreateActive or Roll
+// returns ErrConcurrentWrite (see Store).
 //
 // A failed write is truncated away and the Store stays writable; if the
 // truncate fails, the Store is damaged. vfs.ErrNoSpace stays in the chain.
 func (s *Store) Append(frame []byte) (fileID uint32, offset int64, err error) {
+	unlock, err := s.lockWrite()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer unlock()
 	if err = s.writable(); err != nil {
 		return 0, 0, err
 	}
@@ -118,6 +140,10 @@ func (s *Store) Append(frame []byte) (fileID uint32, offset int64, err error) {
 // completed appends are visible at once. Unknown or dropped file:
 // ErrSegmentNotFound. A range outside the file is ErrCorrupt, rejected before
 // allocating; no size limit applies (DD 2.2.1).
+//
+// Safe concurrently with Close: Close detaches the set under Store.mu before
+// closing any file, so a ReadAt either finishes first or returns
+// ErrStoreClosed (ARCHITECTURE §5.7).
 func (s *Store) ReadAt(fileID uint32, offset, n int64) ([]byte, error) {
 	if n < 1 {
 		return nil, fmt.Errorf("%w: read of %d bytes from file %d", ErrCorrupt, n, fileID)
@@ -136,19 +162,32 @@ func (s *Store) ReadAt(fileID uint32, offset, n int64) ([]byte, error) {
 
 // Roll seals the active segment and makes seg_<nextID>.data active
 // (ARCHITECTURE §5.6): sync current, create next, mark current sealed,
-// install, sync dir. Caller serializes.
+// install, sync dir. Serialized with Append and CreateActive (see Store).
 //
 // The next file never exists before the current one is durable, so a power
 // loss cannot leave a torn tail in a file that is no longer the newest
 // (DD 2.4.4, DD 2.7.2). A failed sync damages the Store. A failed create
 // leaves the current segment synced, unsealed, active and writable.
+//
+// If the active segment already has ID math.MaxUint32 there is no next ID:
+// Roll returns ErrIDsExhausted, whatever nextID is, and damages the Store
+// (DD 2.1, Storage item 7). The segment stays active and readable.
 func (s *Store) Roll(nextID uint32) error {
-	if err := s.writable(); err != nil {
+	unlock, err := s.lockWrite()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err = s.writable(); err != nil {
 		return err
 	}
 	cur, err := s.activeSegment()
 	if err != nil {
 		return err
+	}
+	if cur.name.ID == math.MaxUint32 {
+		s.damaged.Store(true)
+		return fmt.Errorf("%w: %w: no ID above active segment %d", ErrSegmentDamaged, ErrIDsExhausted, cur.name.ID)
 	}
 	if err = s.checkAdd(nextID, addRoll, cur); err != nil {
 		return err
@@ -246,7 +285,46 @@ func (s *Store) Active() (id uint32, size int64, ok bool) {
 	return s.active.name.ID, s.active.size.Load(), true
 }
 
-// DiskBytes returns the total size of all files in the set.
+// Writable reports whether the Store still accepts writes, i.e. it is not
+// damaged. It is the only read-only state in TinyCask: the engine has no flag
+// of its own (ARCHITECTURE §6). Close does not change it.
+func (s *Store) Writable() bool {
+	return !s.damaged.Load()
+}
+
+// FileCounts returns how many files the set holds: segments (seg_ files,
+// active included) and data files (segments plus compaction outputs). After
+// Close it keeps reporting the final set.
+func (s *Store) FileCounts() (segments, dataFiles int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return s.finalSegments, s.finalFiles
+	}
+	return s.countLocked()
+}
+
+// countLocked counts the set for FileCounts. s.mu must be held.
+func (s *Store) countLocked() (segments, dataFiles int) {
+	for _, seg := range s.segs {
+		if seg.name.Kind == KindSegment {
+			segments++
+		}
+	}
+	return segments, len(s.segs)
+}
+
+// lockWrite takes writeMu without waiting and returns its unlock. An overlap
+// is a caller bug, reported as ErrConcurrentWrite (ARCHITECTURE §6).
+func (s *Store) lockWrite() (unlock func(), err error) {
+	if !s.writeMu.TryLock() {
+		return nil, ErrConcurrentWrite
+	}
+	return s.writeMu.Unlock, nil
+}
+
+// DiskBytes returns the total size of all files in the set (the final set
+// after Close).
 func (s *Store) DiskBytes() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -258,7 +336,8 @@ func (s *Store) DiskBytes() int64 {
 }
 
 // Close syncs the active segment (unless damaged) and closes all files. Later
-// calls return ErrStoreClosed; a second Close returns nil.
+// calls return ErrStoreClosed; a second Close returns nil. FileCounts keeps
+// reporting the set as it was.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -266,6 +345,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.finalSegments, s.finalFiles = s.countLocked()
 	segs, active := s.segs, s.active
 	s.segs, s.active = nil, nil
 	s.mu.Unlock()

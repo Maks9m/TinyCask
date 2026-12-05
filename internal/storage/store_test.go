@@ -213,6 +213,9 @@ func TestStore_RegisterOpensSealedFiles(t *testing.T) {
 		assert.Equal(t, want, got, "file %d", id)
 	}
 	assert.Equal(t, int64(len(f1)+len(f2)+len(f3)), s.DiskBytes())
+	segments, files := s.FileCounts()
+	assert.Equal(t, 3, segments, "seg 1, 2 and the active 4; the compaction output is not a segment")
+	assert.Equal(t, 4, files)
 
 	s.mu.RLock()
 	assert.True(t, s.segs[3].sealed.Load(), "registered files are sealed")
@@ -374,6 +377,9 @@ func TestStore_CloseSyncsActiveAndClosesEverything(t *testing.T) {
 	assert.Zero(t, s.DiskBytes())
 	_, _, ok := s.Active()
 	assert.False(t, ok)
+	segments, files := s.FileCounts()
+	assert.Equal(t, [2]int{2, 2}, [2]int{segments, files}, "FileCounts keeps the final set")
+	assert.True(t, s.Writable(), "Close is not damage")
 
 	// Everything written is still on disk for the next run.
 	again := NewStore(ffs, dir)

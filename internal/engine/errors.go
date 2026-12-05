@@ -24,14 +24,19 @@ var ErrValueTooLarge = errors.New("engine: value too large")
 // engine stays writable.
 var ErrNoSpace = errors.New("engine: no space left on device")
 
-// ErrReadOnly reports a write after a failed truncate or fsync (invariant 8).
-// Reads still work; only a restart makes the engine writable again.
+// ErrReadOnly reports that the store refuses writes: a failed truncate, a
+// failed fsync of a file or the directory, or no file ID left (DD 2.3.1.7,
+// DD 2.7.3, DD 2.1). Returned by the write that caused it, whose outcome is
+// then unknown (DD 2.3.3.1), and by every later write. Reads still work;
+// only a restart makes the engine writable again.
 var ErrReadOnly = errors.New("engine: read-only")
 
 // ErrClosed reports a call after Close.
 var ErrClosed = errors.New("engine: closed")
 
-// ErrCorrupt reports a record that failed validation (CRC, header or key).
+// ErrCorrupt reports a record that failed validation (CRC, header or key),
+// an untrustworthy directory, or any lower-layer failure no other engine
+// error names, such as an I/O error (DD 2.3.3.4). The cause is in the chain.
 var ErrCorrupt = errors.New("engine: corrupt data")
 
 // ErrLocked reports that another engine holds the data directory's LOCK.
@@ -40,31 +45,86 @@ var ErrLocked = errors.New("engine: data directory is locked")
 // ErrCompactionRunning reports a compaction request while one is in progress.
 var ErrCompactionRunning = errors.New("engine: compaction already running")
 
-// translate maps lower-layer sentinels to engine ones (ARCHITECTURE §8),
-// keeping the original in the chain.
-func translate(err error) error {
-	if err == nil {
+// Translation at the engine boundary (ARCHITECTURE §8) has two stages:
+//
+//  1. structural: if the store refuses writes after a write operation, the
+//     error is ErrReadOnly wrapping the cause, whatever the cause was
+//     (DD 2.3.3.3). No table order can make "no space" win.
+//  2. otherwise one table maps the cause; anything it does not name becomes
+//     ErrCorrupt (DD 2.3.3.4).
+//
+// ErrClosed wins over both (DD 2.3.3.2). The original error stays in the
+// chain. Reads use stage 2 only: a read-only engine still serves them.
+
+// translateWrite translates the error of an operation that may write:
+// Put, Delete, Open, Close and the interval sync.
+func (e *Engine) translateWrite(err error) error {
+	return translateAt(err, e.store.Writable())
+}
+
+// translateAt is the two-stage translation, given whether the store took
+// writes once the operation was over.
+func translateAt(err error, writable bool) error {
+	switch {
+	case err == nil:
 		return nil
+	case errors.Is(err, ErrClosed), errors.Is(err, ErrReadOnly):
+		return err
+	case errors.Is(err, storage.ErrStoreClosed):
+		return translate(err)
+	case !writable:
+		return fmt.Errorf("%w: %w", ErrReadOnly, err)
+	}
+	return translate(err)
+}
+
+// translate is stage 2: an engine error is returned as it is; otherwise the
+// first matching row of the table wins, and an error no row matches (such as
+// a rolled-back I/O failure) becomes ErrCorrupt, so no lower-layer error
+// leaves the engine on its own (DD 2.3.3.4).
+func translate(err error) error {
+	if err == nil || isEngineError(err) {
+		return err
 	}
 	for _, m := range errorMap() {
 		if errors.Is(err, m.from) {
 			return fmt.Errorf("%w: %w", m.to, err)
 		}
 	}
-	return err
+	return fmt.Errorf("%w: %w", ErrCorrupt, err)
+}
+
+// engineErrors is every engine sentinel (DD 2.3.3.4, ARCHITECTURE §8). A
+// function, not a var, to avoid mutable package state.
+func engineErrors() []error {
+	return []error{
+		ErrKeyNotFound, ErrInvalidKey, ErrKeyTooLarge, ErrValueTooLarge, ErrNoSpace,
+		ErrReadOnly, ErrClosed, ErrCorrupt, ErrLocked, ErrCompactionRunning,
+	}
+}
+
+// isEngineError reports whether err already carries an engine sentinel.
+func isEngineError(err error) bool {
+	for _, s := range engineErrors() {
+		if errors.Is(err, s) {
+			return true
+		}
+	}
+	return false
 }
 
 type errorMapping struct{ from, to error }
 
-// errorMap is a function, not a var, to avoid mutable package state.
-// Order matters: a damaged segment wins over the I/O error that caused it.
+// errorMap is the table of ARCHITECTURE §8. A function, not a var, to avoid
+// mutable package state. Store damage is not a row: stage 1 handles it.
 func errorMap() []errorMapping {
 	return []errorMapping{
-		{storage.ErrSegmentDamaged, ErrReadOnly},
 		{storage.ErrStoreClosed, ErrClosed},
 		{vfs.ErrNoSpace, ErrNoSpace},
 		{vfs.ErrLocked, ErrLocked},
 		{storage.ErrCorrupt, ErrCorrupt},
 		{storage.ErrBadFileName, ErrCorrupt},
+		// Only after Get's last retry; the retry loop sees it untranslated.
+		{storage.ErrSegmentNotFound, ErrCorrupt},
 	}
 }

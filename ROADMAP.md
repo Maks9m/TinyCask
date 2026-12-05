@@ -130,7 +130,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 ./internal/vfs/... && go test -race -count=10 -run 'TestCrash_|TestFault_|Open' ./internal/storage/ ./internal/engine/`
 
 ## G3 — Commit path, group commit, concurrency and errors (3.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/group-commit`
 - **Goal:** One commit path owns the ordering rule and group commit, the interleavings that matter are deterministic tests, the read-only state has one owner, and every error leaving the engine is translated. Part of the scope extension (group commit).
 - **Read first:** DD 2.3 (all), 2.6, 2.7, 2.8.3; ARCHITECTURE §4 (`applyLocked`), §5.1–5.3, §5.6–5.7, §6, §8, §10.

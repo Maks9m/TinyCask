@@ -86,7 +86,8 @@ func openSim(tb testing.TB) (*Engine, *simfs.SimFS) {
 //
 //  1. and 2. checkInvariants: KeyDir equals the log, every entry decodes;
 //  3. no byte range recovery removed held a whole valid record;
-//  4. every data file's synced size equals its size.
+//  4. every data file's synced size equals its size;
+//  5. checkReadOnlyOwner.
 //
 // sim is the test's SimFS for check 4; pass nil on OSFS, which cannot report
 // a synced size.
@@ -102,7 +103,16 @@ func reopen(tb testing.TB, fsys vfs.FS, sim *simfs.SimFS, dir string, opts Optio
 	if sim != nil {
 		checkSynced(tb, sim, fsys, dir)
 	}
+	checkReadOnlyOwner(tb, e)
 	return e
+}
+
+// checkReadOnlyOwner is ARCHITECTURE §13 item 5: Stats().ReadOnly equals
+// !Store.Writable(), so INFO can never report a writable engine whose store
+// refuses writes (ARCHITECTURE §6, "Read-only has one owner").
+func checkReadOnlyOwner(tb testing.TB, e *Engine) {
+	tb.Helper()
+	assert.Equal(tb, !e.store.Writable(), e.Stats().ReadOnly, "Stats().ReadOnly must read the store's state")
 }
 
 // history drives an engine and remembers what every key must hold.

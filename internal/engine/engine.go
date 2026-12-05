@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -34,31 +33,43 @@ type Engine struct {
 	store  *storage.Store
 	keydir *index.KeyDir
 
-	closed   atomic.Bool // one-way; set under mu
-	readOnly atomic.Bool // one-way (invariant 8)
+	// closed is one-way and set under mu. Read-only has no engine flag: it
+	// is the store's state, read through Store.Writable (ARCHITECTURE §6).
+	closed atomic.Bool
 
-	// liveBytes: size of records KeyDir points at (changes with KeyDir).
+	// liveBytes: size of records KeyDir points at; only applyLocked changes it.
 	// diskBytes: size of all data files (changes with appends). Written under mu.
 	liveBytes atomic.Int64
 	diskBytes atomic.Int64
 
-	// bgCancel stops the sync ticker goroutine; bg waits for it (invariant 11).
+	// bgCancel stops the sync ticker goroutine; bg waits for it (ARCHITECTURE §6).
 	// Set by Open, used only by Close.
 	bgCancel context.CancelFunc
 	bg       sync.WaitGroup
 
-	// mu is the writer lock (invariant 2): append + KeyDir update + counters,
-	// rolls, read-only switch, Close. Order: mu → KeyDir → Store (invariant 3).
+	// queueMu guards the commit queue (ARCHITECTURE §5.1). A leaf: held
+	// only to push or pop, never while taking another lock.
+	queueMu sync.Mutex
+	queue   []*request
+
+	// mu is the writer lock (DD 2.3.1.5): a commit batch (appends, its fsync
+	// and the matching KeyDir updates), rolls, Close. Order: mu → KeyDir →
+	// Store (DD 2.6).
 	mu sync.Mutex
 }
 
-// Open opens the engine on dir (created if needed): takes LOCK (ErrLocked if
-// held), replays data files into KeyDir (ARCHITECTURE §5.4) and creates a new
-// active segment.
+// Open opens the engine on dir (created if needed): takes LOCK, replays data
+// files into KeyDir (ARCHITECTURE §5.4) and creates a new active segment.
 //
 // Only a torn tail (DD 2.4.4) in the newest seg_ file is cut and synced. Any
 // other early stop, or a malformed data-file name, fails with ErrCorrupt and
 // leaves the directory as it was.
+//
+// Errors: an invalid Options value (not an engine sentinel, DD 2.3.3.4);
+// ErrLocked if another engine holds dir; ErrCorrupt for damage that is not a
+// torn tail or an untrustworthy directory; ErrReadOnly if an fsync left the
+// store refusing writes; ErrNoSpace if the device is full; ErrCorrupt
+// wrapping any other I/O error (DD 2.3.3.4).
 func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 	opts, err := opts.withDefaults()
 	if err != nil {
@@ -79,16 +90,24 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 		keydir: index.New(),
 	}
 	if err = e.recover(fsys); err != nil {
-		return nil, errors.Join(err, e.store.Close(), e.releaseLock())
+		// Translate before the cleanup, which cannot change what failed.
+		return nil, errors.Join(e.translateWrite(err), e.store.Close(), e.releaseLock())
 	}
 	e.startBackground()
 	return e, nil
 }
 
-// Put stores value under key (ARCHITECTURE §5.1). It is the only operation
-// that checks MaxKeySize and MaxValueSize (DD 2.8.2).
+// Put stores value under key through the commit path (ARCHITECTURE §5.1).
+// It is the only operation that checks MaxKeySize and MaxValueSize
+// (DD 2.8.2). Under SyncAlways it returns after the batch's fsync.
+//
+// Errors, in precedence order (DD 2.3.3.2): ErrClosed; ErrInvalidKey,
+// ErrKeyTooLarge, ErrValueTooLarge; ErrReadOnly (the store refuses writes,
+// or this write left it so: the outcome is unknown, DD 2.3.3.1); ErrNoSpace
+// (rolled back, still writable); ErrCorrupt wrapping any other I/O error of
+// a write that was rolled back (DD 2.3.3.4).
 func (e *Engine) Put(key, value []byte) error {
-	// Fast path; writableLocked re-checks under the lock for a racing Close.
+	// Fast path; the leader re-checks under the lock for a racing Close.
 	if e.closed.Load() {
 		return ErrClosed
 	}
@@ -106,26 +125,21 @@ func (e *Engine) Put(key, value []byte) error {
 	if err != nil {
 		return err
 	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	fileID, off, err := e.appendLocked(frame)
-	if err != nil {
-		return err
-	}
-	valueSize := uint32(len(value)) // safe: bounded by MaxValueSize
-	prev, existed := e.keydir.Put(key, index.CommandIndex{
-		FileID:      fileID,
-		ValueSize:   valueSize,
-		ValueOffset: storage.ValueOffset(off, len(key)),
-		Timestamp:   ts,
+	return e.commit(&request{
+		op:    storage.TypePut,
+		key:   key,
+		frame: frame,
+		// safe: len(value) is bounded by MaxValueSize, a uint32
+		entry: index.CommandIndex{ValueSize: uint32(len(value)), Timestamp: ts},
 	})
-	e.liveBytes.Add(storage.RecordSize(len(key), valueSize) - e.entrySize(key, prev, existed))
-	return nil
 }
 
-// Get returns a copy of key's value or ErrKeyNotFound (ARCHITECTURE §5.2),
-// without the writer lock.
+// Get returns a copy of key's value (ARCHITECTURE §5.2), without the writer
+// lock. It works on a read-only engine.
+//
+// Errors: ErrClosed; ErrInvalidKey; ErrKeyNotFound; ErrCorrupt if the record
+// fails its checks or its file keeps disappearing (DD 2.3.2.5), and wrapping
+// a read I/O error (DD 2.3.3.4).
 func (e *Engine) Get(key []byte) ([]byte, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
@@ -139,6 +153,7 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		if !ok {
 			return nil, ErrKeyNotFound
 		}
+		e.opts.afterLookup()
 		value, err := e.readValue(key, entry)
 		if errors.Is(err, storage.ErrSegmentNotFound) {
 			// A compaction dropped the file after the lookup: look up again.
@@ -147,7 +162,9 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		}
 		return value, err
 	}
-	return nil, fmt.Errorf("engine: get: file kept disappearing after %d attempts: %w", maxGetAttempts, lastErr)
+	// KeyDir keeps pointing at a file that is not there (ARCHITECTURE §8).
+	return nil, translate(fmt.Errorf("engine: get: file kept disappearing after %d attempts: %w",
+		maxGetAttempts, lastErr))
 }
 
 // readValue reads and verifies entry's record with one ReadAt, no KeyDir lock.
@@ -172,8 +189,14 @@ func (e *Engine) readValue(key []byte, entry index.CommandIndex) ([]byte, error)
 	return bytes.Clone(rec.Value), nil
 }
 
-// Delete appends a tombstone for key (ARCHITECTURE §5.3). A missing key gives
-// ErrKeyNotFound and writes nothing.
+// Delete appends a tombstone for key through the commit path (ARCHITECTURE
+// §5.3). The leader checks that the key exists under the writer lock; a
+// missing key writes nothing.
+//
+// Errors, in precedence order (DD 2.3.3.2): ErrClosed; ErrInvalidKey;
+// ErrReadOnly (as for Put); ErrKeyNotFound; ErrNoSpace (rolled back, still
+// writable); ErrCorrupt wrapping any other I/O error of a write that was
+// rolled back (DD 2.3.3.4).
 func (e *Engine) Delete(key []byte) error {
 	if e.closed.Load() {
 		return ErrClosed
@@ -185,27 +208,17 @@ func (e *Engine) Delete(key []byte) error {
 	if err != nil {
 		return err
 	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err = e.writableLocked(); err != nil {
-		return err
-	}
-	// Under the writer lock, so nothing slips in before the tombstone.
-	if _, ok := e.keydir.Get(key); !ok {
-		return ErrKeyNotFound
-	}
-	if _, _, err = e.appendLocked(frame); err != nil {
-		return err
-	}
-	prev, existed := e.keydir.Delete(key)
-	e.liveBytes.Add(-e.entrySize(key, prev, existed))
-	return nil
+	return e.commit(&request{op: storage.TypeDelete, key: key, frame: frame})
 }
 
 // Close stops background work, syncs, closes files and releases LOCK
-// (ARCHITECTURE §5.6). Idempotent; the engine is closed even on error, and
-// other methods then return ErrClosed.
+// (ARCHITECTURE §5.7). Requests still queued, or arriving later, get
+// ErrClosed from their leader. Idempotent; the engine is closed even on
+// error, and other methods then return ErrClosed.
+//
+// Errors: ErrReadOnly if the final fsync failed (writes since the last sync
+// may be lost on power loss); ErrCorrupt wrapping a close or unlock I/O
+// error (DD 2.3.3.4).
 func (e *Engine) Close() error {
 	// Before taking mu: a background sync may be waiting for it.
 	e.stopBackground()
@@ -216,68 +229,9 @@ func (e *Engine) Close() error {
 	}
 	var serr error
 	if err := e.store.Close(); err != nil {
-		serr = fmt.Errorf("engine: close: %w", err)
+		serr = e.translateWrite(fmt.Errorf("engine: close: %w", err))
 	}
-	return errors.Join(serr, e.releaseLock())
-}
-
-// appendLocked rolls if needed, appends, updates diskBytes and applies
-// SyncAlways. Failed truncate/fsync → read-only (invariant 8). On error the
-// caller must not touch KeyDir. e.mu must be held.
-func (e *Engine) appendLocked(frame []byte) (fileID uint32, off int64, err error) {
-	if err = e.writableLocked(); err != nil {
-		return 0, 0, err
-	}
-	if err = e.maybeRollLocked(int64(len(frame))); err != nil {
-		return 0, 0, e.fail(fmt.Errorf("engine: roll: %w", err))
-	}
-	fileID, off, err = e.store.Append(frame)
-	if err != nil {
-		return 0, 0, e.fail(fmt.Errorf("engine: append: %w", err))
-	}
-	// The frame is on file even if the fsync fails, so a failed Put may
-	// still reappear after recovery.
-	e.diskBytes.Add(int64(len(frame)))
-	if err = e.syncAfterAppendLocked(); err != nil {
-		return 0, 0, err
-	}
-	return fileID, off, nil
-}
-
-// maybeRollLocked rolls if n more bytes would pass MaxSegmentSize. Empty
-// segments never roll, so an oversized record lands alone. e.mu must be held.
-func (e *Engine) maybeRollLocked(n int64) error {
-	id, size, ok := e.store.Active()
-	if !ok {
-		return storage.ErrNoActiveSegment
-	}
-	if size == 0 || size+n <= e.opts.MaxSegmentSize {
-		return nil
-	}
-	if id == math.MaxUint32 {
-		return fmt.Errorf("file IDs exhausted at %d", id)
-	}
-	return e.store.Roll(id + 1)
-}
-
-// writableLocked returns why writes are refused, or nil. e.mu must be held.
-func (e *Engine) writableLocked() error {
-	if e.closed.Load() {
-		return ErrClosed
-	}
-	if e.readOnly.Load() {
-		return ErrReadOnly
-	}
-	return nil
-}
-
-// fail goes read-only on a damaged segment (invariant 8) and translates err.
-// e.mu must be held.
-func (e *Engine) fail(err error) error {
-	if errors.Is(err, storage.ErrSegmentDamaged) {
-		e.readOnly.Store(true)
-	}
-	return translate(err)
+	return errors.Join(serr, translate(e.releaseLock()))
 }
 
 // checkKey rejects only an empty key: Get and Delete must reach records of
@@ -290,21 +244,13 @@ func checkKey(key []byte) error {
 }
 
 // encode builds the frame outside the writer lock. The key is pre-checked, so
-// an error here is a bug.
+// an error here is a bug; it still leaves as an engine error (DD 2.3.3.4).
 func (e *Engine) encode(r storage.Record) ([]byte, error) {
 	frame, err := storage.Encode(r)
 	if err != nil {
-		return nil, fmt.Errorf("engine: encode: %w", err)
+		return nil, translate(fmt.Errorf("engine: encode: %w", err))
 	}
 	return frame, nil
-}
-
-// entrySize is an entry's record size, or 0 if !ok.
-func (e *Engine) entrySize(key []byte, entry index.CommandIndex, ok bool) int64 {
-	if !ok {
-		return 0
-	}
-	return storage.RecordSize(len(key), entry.ValueSize)
 }
 
 // timestamp returns Unix ns. Informational only (invariant 4), so a pre-1970

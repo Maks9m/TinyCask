@@ -34,13 +34,27 @@ type Options struct {
 	Logger *slog.Logger
 	// Sync chooses when appends are fsynced (default SyncInterval).
 	Sync SyncPolicy
-	// SyncInterval is the fsync period for SyncInterval (default 1 s).
+	// SyncInterval is the fsync period (default 1 s). It may be set only
+	// with Sync == SyncInterval (DD 2.8.3).
 	SyncInterval time.Duration
 
 	// newTicker starts the sync ticker; tests swap in a hand-driven channel.
 	newTicker tickerFunc
-	// afterTick runs after each tick; tests use it to wait without sleeping.
+
+	// Test hooks (ARCHITECTURE §6): each marks one point where another
+	// goroutine may interleave, so a test can pause there. All default to
+	// no-ops.
+
+	// afterTick runs after each interval sync; tests wait on it.
 	afterTick func()
+	// afterAppend runs in the commit leader right after a frame lands,
+	// with the writer lock held, before KeyDir is updated.
+	afterAppend func()
+	// afterDeleteCheck runs between a Delete's "key exists" check and its
+	// append, with the writer lock held.
+	afterDeleteCheck func()
+	// afterLookup runs in Get between the KeyDir lookup and the read.
+	afterLookup func()
 }
 
 // withDefaults fills zero fields and rejects impossible values.
@@ -69,14 +83,20 @@ func (o Options) withDefaults() (Options, error) {
 	if o.SyncInterval < 0 {
 		return o, fmt.Errorf("engine: SyncInterval %v is negative", o.SyncInterval)
 	}
+	if o.SyncInterval != 0 && o.Sync != SyncInterval {
+		return o, fmt.Errorf("engine: SyncInterval %v is only valid with sync policy %v, not %v (DD 2.8.3)",
+			o.SyncInterval, SyncInterval, o.Sync)
+	}
 	if o.SyncInterval == 0 {
 		o.SyncInterval = DefaultSyncInterval
 	}
 	if o.newTicker == nil {
 		o.newTicker = realTicker
 	}
-	if o.afterTick == nil {
-		o.afterTick = func() {}
+	for _, hook := range []*func(){&o.afterTick, &o.afterAppend, &o.afterDeleteCheck, &o.afterLookup} {
+		if *hook == nil {
+			*hook = func() {}
+		}
 	}
 	return o, nil
 }

@@ -68,11 +68,11 @@ func (e *Engine) recover(fsys vfs.FS) error {
 	}
 	for _, name := range plan.replay {
 		if err = e.store.Register(name); err != nil {
-			return translate(fmt.Errorf("engine: recover: register %s: %w", name, err))
+			return e.translateWrite(fmt.Errorf("engine: recover: register %s: %w", name, err))
 		}
 	}
 	if err = e.store.CreateActive(plan.nextID); err != nil {
-		return translate(fmt.Errorf("engine: create active segment %d: %w", plan.nextID, err))
+		return e.translateWrite(fmt.Errorf("engine: create active segment %d: %w", plan.nextID, err))
 	}
 	// Registered sizes already reflect the tail cut.
 	e.diskBytes.Store(e.store.DiskBytes())
@@ -135,7 +135,9 @@ func planRecovery(names []string) (recoveryPlan, error) {
 // An early stop is classified by the bytes (DD 2.4.4): a torn tail in the
 // last file, if that file is a seg_, becomes a planned tailCut; any other
 // stop is ErrCorrupt naming the file and offset. An I/O error says nothing
-// about the bytes, so it fails without a verdict.
+// about the bytes, so it fails Open without a verdict: nothing on disk
+// changes and the next Open classifies again. (Open still reports it as
+// ErrCorrupt, the catch-all of DD 2.3.3.4.)
 func (e *Engine) replayFile(fsys vfs.FS, name storage.FileName, last bool) (*tailCut, error) {
 	path := filepath.Join(e.dir, name.String())
 	f, err := fsys.Open(path)
@@ -190,28 +192,24 @@ func corruptReason(class storage.StopClass, last bool, name storage.FileName) st
 	}
 }
 
-// replayRecords applies records in order: PUT points the key here, DELETE
-// removes it. Returns sc.Err().
+// replayRecords applies records in order through applyLocked, the same
+// helper the commit leader uses (ARCHITECTURE §4): PUT points the key here,
+// DELETE removes it. Returns sc.Err().
 func (e *Engine) replayRecords(sc *storage.Scanner, fileID uint32) error {
 	for sc.Next() {
 		rec := sc.Record()
-		switch rec.Type {
-		case storage.TypePut:
-			valueSize := uint32(len(rec.Value)) // safe: bounded by MaxValueSize
-			prev, existed := e.keydir.Put(rec.Key, index.CommandIndex{
-				FileID:      fileID,
-				ValueSize:   valueSize,
-				ValueOffset: sc.ValueOffset(),
-				Timestamp:   rec.Timestamp,
-			})
-			e.liveBytes.Add(storage.RecordSize(len(rec.Key), valueSize) - e.entrySize(rec.Key, prev, existed))
-		case storage.TypeDelete:
-			prev, existed := e.keydir.Delete(rec.Key)
-			e.liveBytes.Add(-e.entrySize(rec.Key, prev, existed))
-		default:
+		if !rec.Type.Valid() {
 			// Decode rejects unknown types; reaching here is a codec bug.
 			return fmt.Errorf("%w: file %d offset %d: record type %d", ErrCorrupt, fileID, sc.RecordOffset(), rec.Type)
 		}
+		e.applyLocked(rec.Key, rec.Type, index.CommandIndex{
+			FileID: fileID,
+			// safe: the scanner checked the value against the file size,
+			// and a ValSize field is a uint32
+			ValueSize:   uint32(len(rec.Value)),
+			ValueOffset: sc.ValueOffset(),
+			Timestamp:   rec.Timestamp,
+		})
 	}
 	return sc.Err()
 }

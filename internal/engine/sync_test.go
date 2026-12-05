@@ -30,6 +30,9 @@ func TestOpen_RejectsBadSyncOptions(t *testing.T) {
 	}{
 		{"unknown policy", Options{Sync: SyncNever + 1}},
 		{"negative interval", Options{SyncInterval: -time.Second}},
+		// DD 2.8.3: an interval only makes sense with the interval policy.
+		{"interval with always", Options{Sync: SyncAlways, SyncInterval: time.Second}},
+		{"interval with never", Options{Sync: SyncNever, SyncInterval: time.Second}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +80,7 @@ func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, err, simfs.ErrInjected)
 
 	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	assert.Equal(t, keysBefore, e.Stats().Keys, "KeyDir must not point at an unsynced record")
 	assert.Equal(t, liveBefore, e.Stats().LiveBytes)
 	_, err = e.Get([]byte("new"))
@@ -172,6 +176,7 @@ func TestSync_IntervalFailedSyncMakesReadOnly(t *testing.T) {
 	tk.tick()
 
 	assert.True(t, e.Stats().ReadOnly)
+	checkReadOnlyOwner(t, e)
 	assert.Contains(t, logs.String(), "background fsync failed")
 	require.ErrorIs(t, e.Put([]byte("x"), []byte("y")), ErrReadOnly)
 	assertValue(t, e, "k", "v")

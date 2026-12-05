@@ -79,36 +79,16 @@ func (e *Engine) syncLoop(ctx context.Context, ticks <-chan time.Time, stop func
 	}
 }
 
-// syncTick fsyncs outside the writer lock so writers aren't stalled by disk
-// (ARCHITECTURE §6). Failure → read-only, no retry (invariant 8). No caller to
-// return to, so the error is logged here.
+// syncTick fsyncs without the writer lock so writers aren't stalled by disk
+// (ARCHITECTURE §6). A failure damages the store, which makes the engine
+// read-only with no retry (DD 2.7.3). No caller to return to, so the error
+// is logged here. Close waits for this goroutine before closing the store.
 func (e *Engine) syncTick() {
-	if !e.writable() {
+	if e.closed.Load() || !e.store.Writable() {
 		return
 	}
 	if err := e.store.SyncActive(); err != nil {
-		e.mu.Lock()
-		err = e.fail(fmt.Errorf("engine: interval sync: %w", err))
-		e.mu.Unlock()
-		e.opts.Logger.Error("background fsync failed", "dir", e.dir, "read_only", e.readOnly.Load(), "err", err)
+		err = e.translateWrite(fmt.Errorf("engine: interval sync: %w", err))
+		e.opts.Logger.Error("background fsync failed", "dir", e.dir, "read_only", !e.store.Writable(), "err", err)
 	}
-}
-
-// writable checks the flags under e.mu, never held across I/O.
-func (e *Engine) writable() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.writableLocked() == nil
-}
-
-// syncAfterAppendLocked applies SyncAlways; failure → read-only (invariant 8).
-// e.mu must be held.
-func (e *Engine) syncAfterAppendLocked() error {
-	if e.opts.Sync != SyncAlways {
-		return nil
-	}
-	if err := e.store.SyncActive(); err != nil {
-		return e.fail(fmt.Errorf("engine: sync: %w", err))
-	}
-	return nil
 }
