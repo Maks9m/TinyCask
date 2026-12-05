@@ -1,0 +1,7 @@
+go test fuzz v1
+[]byte("\x03\x05keyvalue\x00\x10k\x07\x00\x04abcdefgh")
+uint8(3)
+uint8(3)
+uint32(4294967295)
+byte('\x01')
+uint16(0)

@@ -16,12 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// goldenFiles is embedded because os is forbidden here (invariant 1).
+// goldenFiles is embedded because os is forbidden here (ARCHITECTURE §2, R-IO).
 //
 //go:embed testdata/*.hex
 var goldenFiles embed.FS
 
-// Samples pinned by testdata/ golden files. Shared by parallel tests: read-only.
+// Samples pinned by testdata/ golden files. Shared by parallel tests: never modified.
 var (
 	samplePut = Record{Timestamp: 1700000000123456789, Type: TypePut, Key: []byte("user"), Value: []byte("data")}
 	sampleDel = Record{Timestamp: 1700000000987654321, Type: TypeDelete, Key: []byte("user")}
@@ -205,9 +205,9 @@ func TestDecodeHeader_ValidatesWithoutPayload(t *testing.T) {
 	buf, err := Encode(samplePut)
 	require.NoError(t, err)
 
-	h, err := DecodeHeader(buf[:HeaderSize])
+	h, err := decodeHeader(buf[:HeaderSize])
 	require.NoError(t, err)
-	assert.Equal(t, Header{
+	assert.Equal(t, header{
 		CRC:       binary.LittleEndian.Uint32(buf),
 		Timestamp: samplePut.Timestamp,
 		Type:      TypePut,
@@ -218,11 +218,11 @@ func TestDecodeHeader_ValidatesWithoutPayload(t *testing.T) {
 
 	// A header checks structure only (DD 2.2.1): a 4 GiB length is legal
 	// here, and the caller checks it against the file before reading.
-	h, err = DecodeHeader(rawFrame(1, 1, math.MaxUint32, nil, false))
+	h, err = decodeHeader(rawFrame(1, 1, math.MaxUint32, nil, false))
 	require.NoError(t, err)
 	assert.Equal(t, uint32(math.MaxUint32), h.ValueSize)
 
-	_, err = DecodeHeader(rawFrame(2, 1, 1, nil, false))
+	_, err = decodeHeader(rawFrame(2, 1, 1, nil, false))
 	requireRule(t, err, ErrCorrupt, violTombstoneValue)
 }
 

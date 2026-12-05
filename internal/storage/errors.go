@@ -14,26 +14,27 @@ var ErrCorrupt = errors.New("storage: corrupt record")
 var ErrInvalidRecord = errors.New("storage: invalid record")
 
 // ErrBadFileName reports a data-file name with a malformed ID. TinyCask never
-// writes one, so the directory cannot be trusted (ARCHITECTURE §3.2).
+// writes one, so the directory cannot be trusted (DD 2.1, Storage item 5;
+// ARCHITECTURE §3.3).
 var ErrBadFileName = errors.New("storage: malformed data file name")
 
-// ErrSegmentNotFound reports a read from a file ID the Store does not hold.
-// During Get it means a compaction won the race: redo the lookup
-// (ARCHITECTURE §5.2).
-var ErrSegmentNotFound = errors.New("storage: segment not found")
+// ErrFileNotFound reports a read from, or a drop of, a data file ID (segment
+// or compaction output) the Store does not hold. During Get it means a
+// compaction won the race: redo the lookup (ARCHITECTURE §5.2).
+var ErrFileNotFound = errors.New("storage: data file not found")
 
-// ErrSegmentDamaged reports that the Store refuses writes for good: a failed
+// ErrStoreDamaged reports that the Store refuses writes for good: a failed
 // truncate, a failed fsync of a file or the directory, or no file ID left
 // (DD 2.3.1.7, DD 2.7.3). The engine reads this state through
 // Store.Writable and is read-only from then on.
-var ErrSegmentDamaged = errors.New("storage: active segment damaged")
+var ErrStoreDamaged = errors.New("storage: store damaged, writes refused")
 
 // ErrNoActiveSegment reports a write on a Store with no active segment yet.
 var ErrNoActiveSegment = errors.New("storage: no active segment")
 
 // ErrSegmentOrder reports a file ID that breaks the Store's ordering rules
-// (invariant 4): duplicate, active not highest, sealed above active, or
-// dropping the active segment.
+// (DD 2.1, ARCHITECTURE §3.3): duplicate, active not highest, sealed above
+// active, or dropping the active segment.
 var ErrSegmentOrder = errors.New("storage: file ID out of order")
 
 // ErrStoreClosed reports a call on a Store after Close.

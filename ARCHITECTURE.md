@@ -427,7 +427,7 @@ The test plan and the properties are in DD 3; the rule-to-test table is DD 3.6.
 | Hook tests | `internal/engine`, `internal/compactor` | one deterministic interleaving per hook (§6) |
 | Property-based | `internal/engine`, `internal/storage`, `internal/index` | DD 3.4 properties 1–8 with `pgregory.net/rapid`; failing cases saved under `testdata/rapid/` and replayed |
 | Fuzz | `storage` (`FuzzDecodeRecord`, `FuzzScanLog`, `FuzzDecodeHint`), `server` (`FuzzParseRequest`) | never panic, never over-allocate; corpus in `testdata/fuzz/` |
-| Mutation | core packages | Gremlins v0.6.0 via `make mutate`; survivors classified in `MUTATION.md` |
+| Mutation | core packages | Gremlins v0.6.0 via `make mutate` (`MUTATE_WORKERS` defaults to 1 locally; CI passes 4); survivors classified in `MUTATION.md` |
 | Benchmarks | `internal/engine`, `scripts/bench.sh` | report-only, in `BENCHMARKS.md`, including group commit on/off and startup with/without hints |
 
 **Shared helpers.** These live in `engine/helpers_test.go`:

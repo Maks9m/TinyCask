@@ -14,7 +14,7 @@ import (
 // just before (from) and the state it left (to). A state is an entry or
 // absent.
 type keyEvent struct {
-	from, to     CommandIndex
+	from, to     Entry
 	fromOK, toOK bool // false: absent
 }
 
@@ -52,7 +52,7 @@ func TestKeyDir_SameKeyWritersMatchModel(t *testing.T) {
 					ev.from, ev.fromOK = kd.Delete(keys[k])
 				} else {
 					// Unique per call: FileID names the writer, the offset the call.
-					ev.to, ev.toOK = CommandIndex{FileID: uint32(w), ValueSize: uint32(k), ValueOffset: int64(i)}, true
+					ev.to, ev.toOK = Entry{FileID: uint32(w), ValueSize: uint32(k), ValueOffset: int64(i)}, true
 					ev.from, ev.fromOK = kd.Put(keys[k], ev.to)
 				}
 				if ev.fromOK {
@@ -90,10 +90,10 @@ func TestKeyDir_SameKeyWritersMatchModel(t *testing.T) {
 }
 
 // checkKeySequence checks the conservation rule of the model for one key.
-func checkKeySequence(tb testing.TB, k int, evs []keyEvent, final CommandIndex, finalOK bool) {
+func checkKeySequence(tb testing.TB, k int, evs []keyEvent, final Entry, finalOK bool) {
 	tb.Helper()
-	handedOn := make(map[CommandIndex]int)
-	produced := make(map[CommandIndex]bool)
+	handedOn := make(map[Entry]int)
+	produced := make(map[Entry]bool)
 	absentFrom, absentTo := 0, 0
 	for _, ev := range evs {
 		if ev.fromOK {

@@ -258,6 +258,29 @@ func TestCommit_GroupCapsAt4MiB(t *testing.T) {
 		opRuns(fsys.Log(), mark))
 }
 
+// TestCommit_GroupFrameAboveByteCapStillCommits (ARCHITECTURE §5.1 step 3):
+// a batch always takes at least one request, so one frame bigger than the
+// 4 MiB batch cap is committed alone instead of waiting forever.
+func TestCommit_GroupFrameAboveByteCapStillCommits(t *testing.T) {
+	fsys := simfs.New()
+	opts := commitOptions(SyncAlways)
+	opts.MaxValueSize = maxBatchBytes + 1
+	opts.MaxSegmentSize = 2 * maxBatchBytes
+	e := openTest(t, fsys, opts)
+	huge := strings.Repeat("h", maxBatchBytes+1)
+	require.Greater(t, recordSize("huge", huge), int64(maxBatchBytes))
+
+	done := make(chan error, 1)
+	go func() { done <- e.Put([]byte("huge"), []byte(huge)) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(deadlockGuard): // turns a hang (the bug) into a failure
+		t.Fatal("a frame above the batch cap was never committed")
+	}
+	assertValue(t, e, "huge", huge)
+}
+
 // TestCommit_GroupWithoutAlwaysHasNoBatchFsync: the other policies use the
 // same path without the fsync step (ARCHITECTURE §5.1).
 func TestCommit_GroupWithoutAlwaysHasNoBatchFsync(t *testing.T) {
@@ -364,6 +387,8 @@ func TestCommit_GroupFailedTruncateFailsEveryWaiter(t *testing.T) {
 		require.ErrorIs(t, err, ErrReadOnly, "request %d", i)
 	}
 	require.ErrorIs(t, errs[1], simfs.ErrInjected, "the failing request keeps its cause")
+	require.ErrorIs(t, errs[0], simfs.ErrInjected,
+		"a request that landed before the damage is refused with the damage as its cause (DD 2.3.1.7)")
 	assert.True(t, e.Stats().ReadOnly)
 	checkReadOnlyOwner(t, e)
 	for _, k := range []string{"a", "b", "c"} {

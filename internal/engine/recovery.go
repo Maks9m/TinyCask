@@ -17,9 +17,9 @@ import (
 // is opened or changed.
 type recoveryPlan struct {
 	// remove: every *.tmp and every file superseded by the highest
-	// compact_<M>.data (invariant 6).
+	// compact_<M>.data (DD 2.4.2).
 	remove []storage.FileName
-	// replay: the rest, by ascending ID = write order (invariant 4).
+	// replay: the rest, by ascending ID = write order (DD 2.4.3).
 	replay []storage.FileName
 	nextID uint32 // new active segment: one above every file seen
 }
@@ -202,7 +202,7 @@ func (e *Engine) replayRecords(sc *storage.Scanner, fileID uint32) error {
 			// Decode rejects unknown types; reaching here is a codec bug.
 			return fmt.Errorf("%w: file %d offset %d: record type %d", ErrCorrupt, fileID, sc.RecordOffset(), rec.Type)
 		}
-		e.applyLocked(rec.Key, rec.Type, index.CommandIndex{
+		e.applyLocked(rec.Key, rec.Type, index.Entry{
 			FileID: fileID,
 			// safe: the scanner checked the value against the file size,
 			// and a ValSize field is a uint32
@@ -215,7 +215,7 @@ func (e *Engine) replayRecords(sc *storage.Scanner, fileID uint32) error {
 }
 
 // removeStale deletes *.tmp and superseded files, then syncs the dir so the
-// deletes are durable (invariant 7).
+// deletes are durable (DD 2.4.5, DD 2.7.2).
 func (e *Engine) removeStale(fsys vfs.FS, stale []storage.FileName) error {
 	if len(stale) == 0 {
 		return nil
@@ -233,7 +233,7 @@ func (e *Engine) removeStale(fsys vfs.FS, stale []storage.FileName) error {
 }
 
 // repairTail truncates the highest-ID file to its last valid record and fsyncs
-// it (invariants 7, 9). Failure fails Open: the file's state is unknown.
+// it (DD 2.4.4, DD 2.4.5, DD 2.7.2). Failure fails Open: the file's state is unknown.
 func (e *Engine) repairTail(fsys vfs.FS, cut tailCut) error {
 	path := filepath.Join(e.dir, cut.name.String())
 	f, err := fsys.Open(path)

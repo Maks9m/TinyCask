@@ -345,7 +345,7 @@ func TestReadOnly_DropSyncDirFailureIsSeenAtOnce(t *testing.T) {
 	require.False(t, e.Stats().ReadOnly)
 
 	fsys.FailNth(simfs.OpSyncDir, 1, nil)
-	require.ErrorIs(t, e.store.Drop([]uint32{1}), storage.ErrSegmentDamaged)
+	require.ErrorIs(t, e.store.Drop([]uint32{1}), storage.ErrStoreDamaged)
 
 	assert.True(t, e.Stats().ReadOnly, "no engine write ran, yet Stats sees the damage")
 	checkReadOnlyOwner(t, e)

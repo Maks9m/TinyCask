@@ -55,7 +55,7 @@ func BenchmarkKeyDir_Insert1M(b *testing.B) {
 
 		kd := New()
 		for i, k := range keys {
-			kd.Put(k, CommandIndex{FileID: 1, ValueSize: 100, ValueOffset: int64(i) * 128, Timestamp: uint64(i)})
+			kd.Put(k, Entry{FileID: 1, ValueSize: 100, ValueOffset: int64(i) * 128, Timestamp: uint64(i)})
 		}
 
 		b.StopTimer()

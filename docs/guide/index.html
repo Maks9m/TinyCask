@@ -557,7 +557,7 @@ figcaption { font-size: 0.86rem; color: var(--ink-3); margin-top: 10px; max-widt
           <div class="sim-panel">
             <div class="panel-title">KeyDir <em>in RAM</em></div>
             <table class="kd"><thead><tr><th>key</th><th>file</th><th>record @</th><th>size</th></tr></thead><tbody id="sim-kd"></tbody></table>
-            <p class="note" style="margin-top: 12px">Shown as record offsets for readability. The real <code>CommandIndex</code> stores the value offset and derives these.</p>
+            <p class="note" style="margin-top: 12px">Shown as record offsets for readability. The real <code>Entry</code> stores the value offset and derives these.</p>
           </div>
         </div>
         <div class="sim-log">
@@ -640,7 +640,7 @@ RecordSize   = 21 + len(key) + ValueSize
     <!-- 04 ============================================================ -->
     <section class="chapter" id="files">
       <div class="chapter-head"><span class="chapter-num">04</span><span class="ref">§3.2 Data directory</span><h2>Files on disk</h2></div>
-      <p>The log is not one endless file. It is split into <b>segments</b>, files of up to 64 MiB. Only one segment, the <b>active</b> one, receives writes. When it is full it is <b>sealed</b> (also called immutable): fsynced and never written again. A new active segment is created. This is called a <b>roll</b> or <b>rotation</b>.</p>
+      <p>The log is not one endless file. It is split into <b>segments</b>, files of up to 64 MiB. Only one segment, the <b>active</b> one, receives writes. When it is full it is <b>sealed</b>: fsynced and never written again. A new active segment is created. This is called a <b>roll</b> or <b>rotation</b>.</p>
       <div class="ls">data/
 ├── LOCK                      <em># held by the running process</em>
 ├── compact_0000000004.data   <em># output of a compaction, replaced seg 1–3</em>
@@ -673,7 +673,7 @@ RecordSize   = 21 + len(key) + ValueSize
     <section class="chapter" id="memory">
       <div class="chapter-head"><span class="chapter-num">05</span><span class="ref">§4 In-memory data model</span><h2>What lives in memory</h2></div>
       <p><b>KeyDir</b> is a Go map from key to a small struct, protected by a read-write lock. The struct is exactly the one from the design doc:</p>
-      <pre><code class="go">type CommandIndex struct {
+      <pre><code class="go">type Entry struct {
     FileID      uint32 // which file holds the newest record
     ValueSize   uint32 // value length in bytes
     ValueOffset int64  // where the value starts inside that file
@@ -682,7 +682,7 @@ RecordSize   = 21 + len(key) + ValueSize
 
 type KeyDir struct {
     mu    sync.RWMutex
-    index map[string]CommandIndex
+    index map[string]Entry
 }</code></pre>
       <p>The map key is a <code>string</code>, not a <code>[]byte</code>. Go does not allow slices as map keys (they cannot be compared with <code>==</code>), and converting <code>[]byte</code> to <code>string</code> copies the bytes, so the caller can reuse its buffer without corrupting the index.</p>
       <div class="tbl"><table>
@@ -703,7 +703,7 @@ type KeyDir struct {
         <li><b>Garbage ratio</b> = 1 − liveBytes / diskBytes. Example: 100 MB on disk, 40 MB live → 0.6. That is at least 0.5 and the disk holds at least 16 MiB, so automatic compaction starts.</li>
       </ul>
       <h3>How much RAM</h3>
-      <p>The design doc's estimate is N × (len(key) + 48 bytes): roughly 16 bytes for the string header, 24 bytes for <code>CommandIndex</code> (4 + 4 + 8 + 8), and a few bytes of map bookkeeping. For one million 32-byte keys the formula gives 80 MB. Go's map adds more overhead, which is why the target says 100–150 MB and a benchmark measures the real number instead of trusting the formula.</p>
+      <p>The design doc's estimate is N × (len(key) + 48 bytes): roughly 16 bytes for the string header, 24 bytes for <code>Entry</code> (4 + 4 + 8 + 8), and a few bytes of map bookkeeping. For one million 32-byte keys the formula gives 80 MB. Go's map adds more overhead, which is why the target says 100–150 MB and a benchmark measures the real number instead of trusting the formula.</p>
       <div class="why"><span class="tag">Why this way</span>
         <p class="q">"What if the keys don't fit in memory?"</p>
         <p>Then this design is the wrong tool, and the design doc says so as a non-goal. Bitcask makes the same trade. An LSM tree such as RocksDB is the usual choice when the index cannot fit in RAM.</p>
@@ -747,7 +747,7 @@ type KeyDir struct {
         <li><b>Compute the record's offset and size, and read the whole record with one <code>pread</code>.</b></li>
         <li><b>Decode: check the CRC and compare the stored key.</b><small>Mismatch → <code>ErrCorrupt</code>. Never return data that failed the check.</small></li>
         <li><b>Copy the value out and return it.</b><small>The caller owns the returned slice and may change it.</small></li>
-        <li><b>If the file vanished in between, go back to step 1.</b><small>Compaction may delete the old file between steps 1 and 2. The store reports <code>ErrSegmentNotFound</code>, and by then KeyDir already points at the new file. At most three tries.</small></li>
+        <li><b>If the file vanished in between, go back to step 1.</b><small>Compaction may delete the old file between steps 1 and 2. The store reports <code>ErrFileNotFound</code>, and by then KeyDir already points at the new file. At most three tries.</small></li>
       </ol>
       <p><b>pread</b> means "positional read": read N bytes at offset X without moving a shared file position. Many goroutines can pread the same file at the same time without disturbing each other. In Go, <code>os.File.ReadAt</code> uses pread on Unix, and TinyCask's <code>vfs.File</code> exposes it through the <code>io.ReaderAt</code> interface. GET never takes the writer lock, so reads do not wait for writes.</p>
       <h3>DELETE</h3>
@@ -960,7 +960,7 @@ type KeyDir struct {
       <ul>
         <li><b>Sentinel errors</b> are package-level values like <code>var ErrKeyNotFound = errors.New("engine: key not found")</code>. Callers compare with <code>errors.Is(err, engine.ErrKeyNotFound)</code>.</li>
         <li><b>Wrapping</b> adds context without losing the original: <code>fmt.Errorf("open %s: %w", name, err)</code>. The message grows ("open seg_0000000003.data: write: no space left on device") and <code>errors.Is</code> still finds the original inside.</li>
-        <li><b>Each layer has its own errors</b> (<code>vfs.ErrNoSpace</code>, <code>storage.ErrCorrupt</code>, <code>storage.ErrSegmentNotFound</code>), and the engine translates them at its boundary. The server only needs to know the engine's errors.</li>
+        <li><b>Each layer has its own errors</b> (<code>vfs.ErrNoSpace</code>, <code>storage.ErrCorrupt</code>, <code>storage.ErrFileNotFound</code>), and the engine translates them at its boundary. The server only needs to know the engine's errors.</li>
         <li><b>Never compare error text.</b> Messages change and wrapping changes them; <code>errors.Is</code> checks identity through the whole chain.</li>
         <li><b>No panic on bad input.</b> Bytes from disk and from the network are input. A panic on bad input turns one corrupt file or one hostile client into a dead server. <code>panic</code> is only for "this cannot happen" programmer bugs.</li>
         <li><b>Log once</b>, at the place that handles the error, not at every level it passes through.</li>
@@ -988,7 +988,7 @@ type KeyDir struct {
         </tbody>
       </table></div>
       <ul>
-        <li><b>Limits before allocation.</b> A client could send <code>$999999999999</code>. The parser checks every length against the limits (line ≤ 64 KiB, ≤ 8 elements, bulk ≤ the max value size) before it allocates or reads anything. <code>FuzzParseFrame</code> tests this with millions of random inputs.</li>
+        <li><b>Limits before allocation.</b> A client could send <code>$999999999999</code>. The parser checks every length against the limits (line ≤ 64 KiB, ≤ 8 elements, bulk ≤ the max value size) before it allocates or reads anything. <code>FuzzParseRequest</code> tests this with millions of random inputs.</li>
         <li><b>Pipelining.</b> A client may send 100 commands without waiting for answers. The server reads them one by one, writes replies into a buffer, and sends the buffer when no more input is waiting: one network round trip instead of 100.</li>
         <li><b>Connections.</b> One goroutine per connection. At most 1024 connections; extra ones are closed at once. An idle connection is closed after 5 minutes; a reply that cannot be written in 10 seconds closes the connection.</li>
         <li><b>Shutdown.</b> On Ctrl+C (SIGINT) or SIGTERM: stop accepting, let running commands finish for up to 5 s, then close the engine. This is a <b>graceful shutdown</b>.</li>
@@ -1106,7 +1106,7 @@ type File interface {
           <tr><td><b>Integration</b></td><td>The pieces work together</td><td>Engine + storage + compactor on SimFS and on real files</td></tr>
           <tr><td><b>Fault injection</b></td><td>Failures are handled</td><td>Torn write, full disk, crash after rename</td></tr>
           <tr><td><b>Model test</b></td><td>No combination of operations and crashes breaks it</td><td>Random operations vs a plain Go map</td></tr>
-          <tr><td><b>Fuzz</b></td><td>Hostile input never panics or over-allocates</td><td><code>FuzzDecodeRecord</code>, <code>FuzzParseFrame</code></td></tr>
+          <tr><td><b>Fuzz</b></td><td>Hostile input never panics or over-allocates</td><td><code>FuzzDecodeRecord</code>, <code>FuzzScanLog</code>, <code>FuzzParseRequest</code></td></tr>
           <tr><td><b>Race detector</b></td><td>No unsynchronized memory access</td><td>Every test runs with <code>-race</code></td></tr>
           <tr><td><b>Benchmarks</b></td><td>How fast, reported, never asserted</td><td>P99 latency and ops/s per workload</td></tr>
         </tbody>
@@ -1526,7 +1526,7 @@ func FuzzDecodeRecord(f *testing.F) {
       if (!e) return fail('ErrKeyNotFound', `GET ${key}: not in KeyDir, so the key does not exist. No disk read happened.`);
       const f = this.files.get(e.fileId);
       const rec = f && f.records.find((r) => r.offset === e.offset);
-      if (!rec) return fail('ErrSegmentNotFound', `GET ${key}: file ${e.fileId} is gone; the real engine retries the lookup.`);
+      if (!rec) return fail('ErrFileNotFound', `GET ${key}: file ${e.fileId} is gone; the real engine retries the lookup.`);
       if (rec.damaged || rec.torn || rec.key !== key) {
         return fail('ErrCorrupt', `GET ${key}: read ${e.size} B from ${this.name(e.fileId)} at offset ${e.offset}, but the CRC does not match. Returned ErrCorrupt instead of wrong data.`);
       }
@@ -2106,7 +2106,6 @@ func FuzzDecodeRecord(f *testing.F) {
     ['Bit rot', '', 'Bits on a storage device that change by themselves over time. Detected by the CRC.', 'record'],
     ['Bitcask', '', 'The log-structured hash table design (Basho, 2010) that TinyCask follows.', 'idea'],
     ['Bulk string', '', 'A RESP value written as $length, then the bytes. Binary-safe.', 'protocol'],
-    ['CommandIndex', '', 'The KeyDir entry: FileID, ValueSize, ValueOffset, Timestamp.', 'memory'],
     ['Compaction', '', 'Copying only live records from old files into a new file, then deleting the old files, to reclaim disk space.', 'compaction'],
     ['Conditional update', '', 'Compaction moves a KeyDir entry to the new file only if it still points at an old file (UpdateIf).', 'compaction'],
     ['Conformance suite', '', 'One test suite run against both the real and the fake file system, to keep the fake honest.', 'vfs'],
@@ -2121,6 +2120,7 @@ func FuzzDecodeRecord(f *testing.F) {
     ['depguard', '', 'A golangci-lint check that forbids certain imports in certain packages. Enforces the layer rules.', 'packages'],
     ['diskBytes / liveBytes', '', 'Total size of all data files / of the records KeyDir points at. Their ratio drives compaction.', 'memory'],
     ['Durability', '', 'Acknowledged data stays saved through crashes and, depending on the sync mode, power loss.', 'durability'],
+    ['Entry', '', 'The KeyDir value (index.Entry, named CommandIndex before design doc v1.2): FileID, ValueSize, ValueOffset, Timestamp.', 'memory'],
     ['Exported name', '', 'A Go identifier starting with a capital letter, visible to other packages.', 'go'],
     ['Fail-stop', '', 'On damage that cannot be safely repaired, stop with a clear error instead of continuing with wrong data.', 'recovery'],
     ['Fault injection', '', 'Deliberately making operations fail in tests to check that failures are handled.', 'vfs'],

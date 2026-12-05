@@ -45,8 +45,8 @@ func realTicker(d time.Duration) (<-chan time.Time, func()) {
 	return t.C, t.Stop
 }
 
-// startBackground starts background goroutines (ARCHITECTURE §5.4 step 6).
-// Close cancels and waits for them (invariant 11).
+// startBackground starts background goroutines (ARCHITECTURE §5.4 step 7).
+// Close cancels and waits for them (ARCHITECTURE §6, Goroutines).
 func (e *Engine) startBackground() {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.bgCancel = cancel

@@ -21,8 +21,8 @@ func newRand(tb testing.TB) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 }
 
-func entry(fileID uint32, off int64) CommandIndex {
-	return CommandIndex{FileID: fileID, ValueSize: 7, ValueOffset: off, Timestamp: uint64(off) * 10}
+func entry(fileID uint32, off int64) Entry {
+	return Entry{FileID: fileID, ValueSize: 7, ValueOffset: off, Timestamp: uint64(off) * 10}
 }
 
 func TestKeyDir_Empty(t *testing.T) {
@@ -35,7 +35,7 @@ func TestKeyDir_Empty(t *testing.T) {
 
 	prev, existed := kd.Delete([]byte("missing"))
 	assert.False(t, existed, "deleting an absent key reports nothing removed")
-	assert.Equal(t, CommandIndex{}, prev)
+	assert.Equal(t, Entry{}, prev)
 	assert.Equal(t, 0, kd.Len())
 }
 
@@ -47,7 +47,7 @@ func TestKeyDir_PutGetDelete(t *testing.T) {
 
 	prev, existed := kd.Put(k, first)
 	assert.False(t, existed, "first Put has no previous entry")
-	assert.Equal(t, CommandIndex{}, prev)
+	assert.Equal(t, Entry{}, prev)
 	got, ok := kd.Get(k)
 	require.True(t, ok)
 	assert.Equal(t, first, got)
@@ -72,16 +72,24 @@ func TestKeyDir_PutGetDelete(t *testing.T) {
 	assert.False(t, existed, "second Delete finds nothing")
 }
 
-func TestKeyDir_EmptyKeyIsDistinct(t *testing.T) {
+// The engine rejects empty keys, but KeyDir itself must still treat nil and
+// []byte{} as one key, since both convert to the same string.
+func TestKeyDir_NilAndEmptyKeyAreOneKey(t *testing.T) {
 	t.Parallel()
-	// The engine rejects empty keys, but nil and []byte{} must still be one key.
 	kd := New()
 	kd.Put(nil, entry(1, 1))
 	got, ok := kd.Get([]byte{})
 	require.True(t, ok)
 	assert.Equal(t, entry(1, 1), got)
-	_, ok = kd.Get([]byte{0})
-	assert.False(t, ok)
+	assert.Equal(t, 1, kd.Len())
+}
+
+func TestKeyDir_EmptyKeyDiffersFromZeroByte(t *testing.T) {
+	t.Parallel()
+	kd := New()
+	kd.Put([]byte{}, entry(1, 1))
+	_, ok := kd.Get([]byte{0})
+	assert.False(t, ok, "a key of one zero byte is not the empty key")
 }
 
 func TestKeyDir_PutCopiesKey(t *testing.T) {
@@ -106,7 +114,7 @@ func TestKeyDir_UpdateIfDoesNotRetainKey(t *testing.T) {
 	kd.Put([]byte("alpha"), entry(1, 10))
 
 	buf := []byte("alpha")
-	require.True(t, kd.UpdateIf(buf, func(CommandIndex) bool { return true }, entry(5, 20)))
+	require.True(t, kd.UpdateIf(buf, func(Entry) bool { return true }, entry(5, 20)))
 	copy(buf, "omega")
 
 	got, ok := kd.Get([]byte("alpha"))
@@ -119,13 +127,13 @@ func TestKeyDir_UpdateIfDoesNotRetainKey(t *testing.T) {
 func TestKeyDir_UpdateIf(t *testing.T) {
 	t.Parallel()
 	const mergeID = 10 // compaction output ID M: swap only entries in files < M
-	older := func(cur CommandIndex) bool { return cur.FileID < mergeID }
+	older := func(cur Entry) bool { return cur.FileID < mergeID }
 
 	tests := []struct {
 		name      string
-		existing  *CommandIndex
+		existing  *Entry
 		wantOK    bool
-		wantEntry *CommandIndex // nil: key must be absent afterwards
+		wantEntry *Entry // nil: key must be absent afterwards
 		wantCalls int
 	}{
 		{
@@ -159,7 +167,7 @@ func TestKeyDir_UpdateIf(t *testing.T) {
 				kd.Put(k, *tc.existing)
 			}
 			calls := 0
-			cond := func(cur CommandIndex) bool {
+			cond := func(cur Entry) bool {
 				calls++
 				require.NotNil(t, tc.existing)
 				assert.Equal(t, *tc.existing, cur, "cond sees the current entry")
@@ -187,17 +195,17 @@ func TestKeyDir_UpdateIf(t *testing.T) {
 type refMap struct {
 	// mu protects m.
 	mu sync.Mutex
-	m  map[string]CommandIndex
+	m  map[string]Entry
 }
 
-func (r *refMap) get(k string) (CommandIndex, bool) {
+func (r *refMap) get(k string) (Entry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.m[k]
 	return e, ok
 }
 
-func (r *refMap) set(k string, e CommandIndex) {
+func (r *refMap) set(k string, e Entry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.m[k] = e
@@ -232,7 +240,7 @@ func TestKeyDir_ConcurrentMatchesModel(t *testing.T) {
 	}
 
 	kd := New()
-	ref := &refMap{m: make(map[string]CommandIndex)}
+	ref := &refMap{m: make(map[string]Entry)}
 	done := make(chan struct{})
 	var readersWG, writersWG sync.WaitGroup
 
@@ -264,7 +272,7 @@ func TestKeyDir_ConcurrentMatchesModel(t *testing.T) {
 				k := keys[i]
 				ks := string(k)
 				want, wantOK := ref.get(ks)
-				e := CommandIndex{
+				e := Entry{
 					FileID:      uint32(r.IntN(2 * mergeID)),
 					ValueSize:   uint32(i),
 					ValueOffset: r.Int64N(1 << 20),
@@ -283,7 +291,7 @@ func TestKeyDir_ConcurrentMatchesModel(t *testing.T) {
 					ref.del(ks)
 				default:
 					e.FileID = mergeID
-					swapped := kd.UpdateIf(k, func(cur CommandIndex) bool { return cur.FileID < mergeID }, e)
+					swapped := kd.UpdateIf(k, func(cur Entry) bool { return cur.FileID < mergeID }, e)
 					wantSwap := wantOK && want.FileID < mergeID
 					assert.Equal(t, wantSwap, swapped)
 					if wantSwap {

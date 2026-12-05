@@ -72,9 +72,9 @@ type Record struct {
 	Value     []byte // empty for tombstones
 }
 
-// Header is a decoded record header that passed the structure rules. Its
+// header is a decoded record header that passed the structure rules. Its
 // lengths are not yet checked against any file.
-type Header struct {
+type header struct {
 	CRC       uint32
 	Timestamp uint64
 	Type      RecordType
@@ -83,7 +83,7 @@ type Header struct {
 }
 
 // RecordSize is the full frame length this header describes.
-func (h Header) RecordSize() int64 {
+func (h header) RecordSize() int64 {
 	return frameSize(int64(h.KeySize), int64(h.ValueSize))
 }
 
@@ -131,15 +131,15 @@ func Encode(r Record) ([]byte, error) {
 	return buf, nil
 }
 
-// DecodeHeader checks the first HeaderSize bytes against the structure rules
+// decodeHeader checks the first HeaderSize bytes against the structure rules
 // (length, type, empty key, tombstone value) and never reads past them. The
 // caller must check the lengths against the bytes in the file before sizing
 // a read from them (DD 2.2.1). Failures wrap ErrCorrupt.
-func DecodeHeader(buf []byte) (Header, error) {
+func decodeHeader(buf []byte) (header, error) {
 	if len(buf) < HeaderSize {
-		return Header{}, corrupt(violShortHeader, "have %d of %d bytes", len(buf), HeaderSize)
+		return header{}, corrupt(violShortHeader, "have %d of %d bytes", len(buf), HeaderSize)
 	}
-	h := Header{
+	h := header{
 		CRC:       binary.LittleEndian.Uint32(buf[offCRC:]),
 		Timestamp: binary.LittleEndian.Uint64(buf[offTimestamp:]),
 		Type:      RecordType(buf[offType]),
@@ -147,7 +147,7 @@ func DecodeHeader(buf []byte) (Header, error) {
 		ValueSize: binary.LittleEndian.Uint32(buf[offValueSize:]),
 	}
 	if rule, detail := checkStructure(h.Type, uint64(h.KeySize), uint64(h.ValueSize)); rule != "" {
-		return Header{}, corrupt(rule, "%s", detail)
+		return header{}, corrupt(rule, "%s", detail)
 	}
 	return h, nil
 }
@@ -158,7 +158,7 @@ func DecodeHeader(buf []byte) (Header, error) {
 // No allocation: Key and Value alias buf, capped so appending to one can't
 // overwrite the other. Copy them before reusing buf.
 func Decode(buf []byte) (Record, error) {
-	h, err := DecodeHeader(buf)
+	h, err := decodeHeader(buf)
 	if err != nil {
 		return Record{}, err
 	}

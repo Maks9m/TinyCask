@@ -338,19 +338,19 @@ func TestEngine_GetDetectsCorruptIndex(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		entry   index.CommandIndex
+		entry   index.Entry
 		wantErr error
 	}{
 		{"points at another key's record", entryB, ErrCorrupt},
-		{"points past the end of the file", index.CommandIndex{
+		{"points past the end of the file", index.Entry{
 			FileID: entryB.FileID, ValueSize: 4, ValueOffset: entryB.ValueOffset + 100,
 		}, ErrCorrupt},
-		{"points into the middle of a record", index.CommandIndex{
+		{"points into the middle of a record", index.Entry{
 			FileID: entryB.FileID, ValueSize: 4, ValueOffset: entryB.ValueOffset - 2,
 		}, ErrCorrupt},
 		// ARCHITECTURE §8: after Get's last retry the engine error is
 		// ErrCorrupt; the storage error stays in the chain.
-		{"file that never existed", index.CommandIndex{
+		{"file that never existed", index.Entry{
 			FileID: 99, ValueSize: 4, ValueOffset: entryB.ValueOffset,
 		}, ErrCorrupt},
 	}

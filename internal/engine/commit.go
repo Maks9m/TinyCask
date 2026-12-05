@@ -27,7 +27,7 @@ type request struct {
 	frame []byte
 	// entry is the KeyDir entry a PUT will get; the leader sets FileID and
 	// ValueOffset once the frame has landed.
-	entry index.CommandIndex
+	entry index.Entry
 
 	cause error // why the leader refused or failed it, before translation
 	err   error // the result the caller gets
@@ -158,7 +158,7 @@ func (e *Engine) runBatchLocked(batch []*request) {
 // interval sync) damaged the store.
 func batchResult(cause, damage error, writable bool) error {
 	if !writable && (cause == nil || errors.Is(cause, ErrKeyNotFound)) {
-		cause = cmp.Or(damage, storage.ErrSegmentDamaged)
+		cause = cmp.Or(damage, storage.ErrStoreDamaged)
 	}
 	return translateAt(cause, writable)
 }
@@ -218,7 +218,7 @@ func (e *Engine) writableLocked() error {
 		return ErrClosed
 	}
 	if !e.store.Writable() {
-		return fmt.Errorf("%w: %w", ErrReadOnly, storage.ErrSegmentDamaged)
+		return fmt.Errorf("%w: %w", ErrReadOnly, storage.ErrStoreDamaged)
 	}
 	return nil
 }
@@ -237,9 +237,9 @@ func (e *Engine) liveLocked(key []byte, overlay map[string]bool) bool {
 // a PUT points key at entry, a DELETE removes key, and liveBytes moves by
 // the same records. The commit leader and replay both call it. e.mu must be
 // held, or the engine not yet shared (Open).
-func (e *Engine) applyLocked(key []byte, op storage.RecordType, entry index.CommandIndex) {
+func (e *Engine) applyLocked(key []byte, op storage.RecordType, entry index.Entry) {
 	var (
-		prev    index.CommandIndex
+		prev    index.Entry
 		existed bool
 		added   int64
 	)

@@ -175,6 +175,8 @@ func TestRecover_TornTailInHighestFileIsTruncated(t *testing.T) {
 			require.ErrorIs(t, err, ErrKeyNotFound)
 			assert.Contains(t, logs.String(), "torn tail")
 			assert.Contains(t, logs.String(), last)
+			assert.Contains(t, logs.String(), fmt.Sprintf("dropped_bytes=%d", len(d.bytes)),
+				"the warning reports how many bytes were cut")
 		})
 	}
 }
