@@ -24,18 +24,28 @@ var (
 
 // SimFS is an in-memory vfs.FS that behaves like OSFS: names map to inodes,
 // handles survive Rename/Remove, reads see unsynced bytes, and each file
-// tracks its synced length.
+// tracks its synced length. Create, Rename, Remove and MkdirAll stay pending
+// until SyncDir of their directory; a power-loss Restart undoes the pending
+// ones (ARCHITECTURE §11).
 //
-// Safe for concurrent use and deterministic (no clock, no randomness).
-// Namespace ops are durable at once, a documented simplification
-// (ARCHITECTURE §11), so SyncDir only checks that dir exists.
+// Safe for concurrent use and deterministic (no clock; randomness only from
+// an rng the test passes to KeepUnsyncedPrefix).
 type SimFS struct {
-	// mu guards the maps and all inode/handle state. One lock gives all calls
-	// a global order, which fault injection relies on ("the Nth write").
-	mu    sync.Mutex
-	files map[string]*inode   // cleaned path → file
-	dirs  map[string]struct{} // dirs made by MkdirAll; roots are implicit
-	flt   faults              // faults, crash state, handle generation
+	// mu guards everything below and all inode/handle state. One lock gives
+	// all calls a global order, which fault injection relies on ("the Nth
+	// write").
+	mu      sync.Mutex
+	files   map[string]*inode   // live namespace: cleaned path → file
+	dirs    map[string]struct{} // live dirs made by MkdirAll; roots are implicit
+	durable namespace           // what a power loss keeps
+	flt     faults              // faults, crash state, handle generation, log
+}
+
+// namespace is a copy of the directory entries as of each directory's last
+// SyncDir.
+type namespace struct {
+	files map[string]*inode
+	dirs  map[string]struct{}
 }
 
 // inode is one file's contents, shared by all handles on it.
@@ -52,20 +62,41 @@ func New() *SimFS {
 	return &SimFS{
 		files: make(map[string]*inode),
 		dirs:  make(map[string]struct{}),
-		flt:   faults{nth: make(map[Op]nthFault), quota: NoQuota},
+		durable: namespace{
+			files: make(map[string]*inode),
+			dirs:  make(map[string]struct{}),
+		},
+		flt: faults{
+			nth:   make(map[Op]nthFault),
+			hooks: make(map[Op]func(string)),
+			quota: NoQuota,
+		},
 	}
+}
+
+// begin runs op's hook, takes s.mu and returns why the call must fail before
+// doing anything: a crash or an injected fault. On a nil error the caller
+// holds s.mu and must release it; on an error s.mu is already released.
+func (s *SimFS) begin(op Op, name string) error {
+	s.runHook(op, name)
+	s.mu.Lock()
+	if err := s.alive(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if err := s.injectErr(op); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Create makes a new empty file; fs.ErrExist if name exists.
 func (s *SimFS) Create(name string) (vfs.File, error) {
-	s.mu.Lock()
+	if err := s.begin(OpCreate, name); err != nil {
+		return nil, pathErr("open", name, err)
+	}
 	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
-		return nil, pathErr("open", name, err)
-	}
-	if err := s.inject(OpCreate); err != nil {
-		return nil, pathErr("open", name, err)
-	}
 	p := filepath.Clean(name)
 	if s.isDir(p) || s.files[p] != nil {
 		return nil, pathErr("open", name, fs.ErrExist)
@@ -75,33 +106,31 @@ func (s *SimFS) Create(name string) (vfs.File, error) {
 	}
 	ino := &inode{}
 	s.files[p] = ino
+	s.record(OpCreate, p)
 	return &file{fs: s, name: name, ino: ino, gen: s.flt.gen}, nil
 }
 
 // Open opens an existing file; fs.ErrNotExist if missing.
 func (s *SimFS) Open(name string) (vfs.File, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
+	if err := s.begin(OpOpen, name); err != nil {
 		return nil, pathErr("open", name, err)
 	}
-	ino, err := s.lookupFile(filepath.Clean(name))
+	defer s.mu.Unlock()
+	p := filepath.Clean(name)
+	ino, err := s.lookupFile(p)
 	if err != nil {
 		return nil, pathErr("open", name, err)
 	}
+	s.record(OpOpen, p)
 	return &file{fs: s, name: name, ino: ino, gen: s.flt.gen}, nil
 }
 
 // Remove deletes a file or an empty directory. Open handles keep working.
 func (s *SimFS) Remove(name string) error {
-	s.mu.Lock()
+	if err := s.begin(OpRemove, name); err != nil {
+		return pathErr("remove", name, err)
+	}
 	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
-		return pathErr("remove", name, err)
-	}
-	if err := s.inject(OpRemove); err != nil {
-		return pathErr("remove", name, err)
-	}
 	p := filepath.Clean(name)
 	switch {
 	case s.files[p] != nil:
@@ -116,20 +145,17 @@ func (s *SimFS) Remove(name string) error {
 	default:
 		return pathErr("remove", name, fs.ErrNotExist)
 	}
+	s.record(OpRemove, p)
 	return nil
 }
 
 // Rename atomically moves file oldName to newName, replacing it. Open handles
 // keep working. Directories can't be renamed (TinyCask never does).
 func (s *SimFS) Rename(oldName, newName string) error {
-	s.mu.Lock()
+	if err := s.begin(OpRename, oldName); err != nil {
+		return pathErr("rename", oldName, err)
+	}
 	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
-		return pathErr("rename", oldName, err)
-	}
-	if err := s.inject(OpRename); err != nil {
-		return pathErr("rename", oldName, err)
-	}
 	oldP, newP := filepath.Clean(oldName), filepath.Clean(newName)
 	ino, err := s.lookupFile(oldP)
 	if err != nil {
@@ -146,16 +172,16 @@ func (s *SimFS) Rename(oldName, newName string) error {
 	}
 	s.files[newP] = ino
 	delete(s.files, oldP)
+	s.record(OpRename, oldP, newP)
 	return nil
 }
 
 // List returns the sorted base names in dir.
 func (s *SimFS) List(dir string) ([]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
+	if err := s.begin(OpList, dir); err != nil {
 		return nil, pathErr("readdir", dir, err)
 	}
+	defer s.mu.Unlock()
 	p := filepath.Clean(dir)
 	if err := s.checkDir(p); err != nil {
 		return nil, pathErr("readdir", dir, err)
@@ -165,13 +191,13 @@ func (s *SimFS) List(dir string) ([]string, error) {
 	return names, nil
 }
 
-// MkdirAll creates dir and any missing parents; no error if it exists.
+// MkdirAll creates dir and any missing parents; no error if it exists. The
+// new directories are pending until SyncDir of each one's parent.
 func (s *SimFS) MkdirAll(dir string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
+	if err := s.begin(OpMkdirAll, dir); err != nil {
 		return pathErr("mkdir", dir, err)
 	}
+	defer s.mu.Unlock()
 	p := filepath.Clean(dir)
 	var missing []string
 	for !s.isDir(p) {
@@ -181,33 +207,36 @@ func (s *SimFS) MkdirAll(dir string) error {
 		missing = append(missing, p)
 		p = filepath.Dir(p)
 	}
-	for _, d := range missing {
+	for _, d := range slices.Backward(missing) {
 		s.dirs[d] = struct{}{}
+		s.record(OpMkdirAll, d)
 	}
 	return nil
 }
 
-// SyncDir checks that dir exists. Namespace changes are already durable.
+// SyncDir makes the creates, renames and removes of entries directly inside
+// dir durable.
 func (s *SimFS) SyncDir(dir string) error {
-	s.mu.Lock()
+	if err := s.begin(OpSyncDir, dir); err != nil {
+		return pathErr("sync", dir, err)
+	}
 	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
+	p := filepath.Clean(dir)
+	if err := s.checkDir(p); err != nil {
 		return pathErr("sync", dir, err)
 	}
-	if err := s.checkDir(filepath.Clean(dir)); err != nil {
-		return pathErr("sync", dir, err)
-	}
+	s.syncDir(p)
+	s.record(OpSyncDir, p)
 	return nil
 }
 
 // Lock takes an exclusive lock on name, creating it if needed (vfs.ErrLocked
 // if held). Like flock, the lock belongs to the inode; Close releases it.
 func (s *SimFS) Lock(name string) (io.Closer, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.alive(); err != nil {
+	if err := s.begin(OpLock, name); err != nil {
 		return nil, pathErr("open", name, err)
 	}
+	defer s.mu.Unlock()
 	p := filepath.Clean(name)
 	if s.isDir(p) {
 		return nil, pathErr("open", name, errIsDir)
@@ -224,6 +253,7 @@ func (s *SimFS) Lock(name string) (io.Closer, error) {
 		return nil, fmt.Errorf("simfs: lock %s: %w", name, vfs.ErrLocked)
 	}
 	ino.locked = true
+	s.record(OpLock, p)
 	return &lockHandle{fs: s, name: name, ino: ino, gen: s.flt.gen}, nil
 }
 

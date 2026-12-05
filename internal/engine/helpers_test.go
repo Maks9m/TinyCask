@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
 	"math"
+	"math/rand/v2"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,17 @@ const (
 	testDir         = "/db/data"
 	testSegmentSize = 4 << 10 // 4 KiB: rolls after a handful of records
 )
+
+// seedFlag seeds randomized tests; re-run with -seed=<logged seed>.
+var seedFlag = flag.Uint64("seed", 1, "seed for randomized engine tests")
+
+// testRand returns the test's one source of randomness, logging its seed.
+func testRand(tb testing.TB) *rand.Rand {
+	tb.Helper()
+	seed := *seedFlag
+	tb.Logf("seed=%d", seed)
+	return rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+}
 
 // testClock is the fixed time every test engine stamps records with.
 func testClock() time.Time { return time.Unix(1_700_000_000, 0) }
@@ -194,8 +206,9 @@ func encodeRecs(tb testing.TB, recs ...storage.Record) []byte {
 }
 
 // writeDataFile creates dir/base holding recs and returns its size. With
-// sync false the bytes stay unsynced, as after a crash before any fsync, so
-// a power loss before recovery syncs the file would drop them.
+// sync true the bytes and the name (dir and every parent) are durable. With
+// sync false both stay pending, as after a crash before any fsync, so a power
+// loss before recovery syncs the file would drop them (vfs.FS promise 3).
 func writeDataFile(tb testing.TB, fsys vfs.FS, dir, base string, sync bool, recs ...storage.Record) int64 {
 	tb.Helper()
 	require.NoError(tb, fsys.MkdirAll(dir))
@@ -208,6 +221,12 @@ func writeDataFile(tb testing.TB, fsys vfs.FS, dir, base string, sync bool, recs
 	}
 	if sync {
 		require.NoError(tb, f.Sync())
+		for d := dir; ; d = filepath.Dir(d) {
+			require.NoError(tb, fsys.SyncDir(d))
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
 	}
 	require.NoError(tb, f.Close())
 	return int64(len(data))
@@ -395,164 +414,4 @@ func damageByRule(tb testing.TB, rule string) damage {
 	}
 	require.Failf(tb, "no damage case", "rule %q", rule)
 	return damage{}
-}
-
-// errInjected is what faultFS returns for an armed fault.
-var errInjected = errors.New("injected fault")
-
-// fsOp names an operation faultFS can fail.
-type fsOp string
-
-const (
-	opCreate   fsOp = "create"
-	opOpen     fsOp = "open"
-	opRemove   fsOp = "remove"
-	opList     fsOp = "list"
-	opSyncDir  fsOp = "syncdir"
-	opWrite    fsOp = "write"
-	opRead     fsOp = "read"
-	opSync     fsOp = "sync"
-	opTruncate fsOp = "truncate"
-)
-
-// fault is a one-shot failure of the next call of an operation.
-type fault struct {
-	err error
-	n   int // bytes applied before err (write only)
-	// after is how many ReadAt calls succeed before err (read only).
-	after int
-}
-
-// faultFS wraps a SimFS and fails chosen operations once. It is a minimal
-// stand-in for SimFS fault injection; G2 replaces it with simfs.FailNth.
-type faultFS struct {
-	vfs.FS
-	// sim is the wrapped SimFS, for reopen's synced-size check.
-	sim *simfs.SimFS
-
-	// mu protects armed.
-	mu    sync.Mutex
-	armed map[fsOp]fault
-}
-
-func newFaultFS() *faultFS {
-	sim := simfs.New()
-	return &faultFS{FS: sim, sim: sim, armed: make(map[fsOp]fault)}
-}
-
-// arm makes the next call of op fail with f.
-func (f *faultFS) arm(op fsOp, flt fault) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.armed[op] = flt
-}
-
-func (f *faultFS) take(op fsOp) (fault, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	flt, ok := f.armed[op]
-	delete(f.armed, op)
-	return flt, ok
-}
-
-func (f *faultFS) Create(name string) (vfs.File, error) {
-	if flt, ok := f.take(opCreate); ok {
-		return nil, flt.err
-	}
-	file, err := f.FS.Create(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: file, fs: f}, nil
-}
-
-func (f *faultFS) Open(name string) (vfs.File, error) {
-	if flt, ok := f.take(opOpen); ok {
-		return nil, flt.err
-	}
-	file, err := f.FS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &faultFile{File: file, fs: f}, nil
-}
-
-func (f *faultFS) Remove(name string) error {
-	if flt, ok := f.take(opRemove); ok {
-		return flt.err
-	}
-	return f.FS.Remove(name)
-}
-
-func (f *faultFS) List(dir string) ([]string, error) {
-	if flt, ok := f.take(opList); ok {
-		return nil, flt.err
-	}
-	return f.FS.List(dir)
-}
-
-func (f *faultFS) SyncDir(dir string) error {
-	if flt, ok := f.take(opSyncDir); ok {
-		return flt.err
-	}
-	return f.FS.SyncDir(dir)
-}
-
-// faultFile is a File created through faultFS.
-type faultFile struct {
-	vfs.File
-	fs *faultFS
-}
-
-func (f *faultFile) Write(p []byte) (int, error) {
-	flt, ok := f.fs.take(opWrite)
-	if !ok {
-		return f.File.Write(p)
-	}
-	n := min(flt.n, len(p))
-	if n > 0 {
-		if _, err := f.File.Write(p[:n]); err != nil {
-			return 0, err
-		}
-	}
-	return n, flt.err
-}
-
-func (f *faultFile) ReadAt(p []byte, off int64) (int, error) {
-	if flt, ok := f.fs.takeRead(); ok {
-		return 0, flt.err
-	}
-	return f.File.ReadAt(p, off)
-}
-
-// takeRead counts a ReadAt against an armed read fault: it lets fault.after
-// calls through, then fires once.
-func (f *faultFS) takeRead() (fault, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	flt, ok := f.armed[opRead]
-	if !ok {
-		return fault{}, false
-	}
-	if flt.after > 0 {
-		flt.after--
-		f.armed[opRead] = flt
-		return fault{}, false
-	}
-	delete(f.armed, opRead)
-	return flt, true
-}
-
-func (f *faultFile) Sync() error {
-	if flt, ok := f.fs.take(opSync); ok {
-		return flt.err
-	}
-	return f.File.Sync()
-}
-
-func (f *faultFile) Truncate(size int64) error {
-	if flt, ok := f.fs.take(opTruncate); ok {
-		return flt.err
-	}
-	return f.File.Truncate(size)
 }
