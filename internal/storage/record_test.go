@@ -99,6 +99,8 @@ func TestRecord_RoundTrip(t *testing.T) {
 	}
 }
 
+// TestDecode_DetectsEverySingleBitFlip (DD 2.2.1): the CRC and the
+// structure rules reject every single-bit change of a frame.
 func TestDecode_DetectsEverySingleBitFlip(t *testing.T) {
 	t.Parallel()
 	for _, rec := range []Record{samplePut, sampleDel} {
@@ -310,6 +312,8 @@ func readGolden(tb testing.TB, name string) []byte {
 	return b
 }
 
+// TestRecord_GoldenV1 (DD 2.2.1): Encode produces, and Decode reads, the
+// frozen v1 bytes kept in testdata.
 func TestRecord_GoldenV1(t *testing.T) {
 	t.Parallel()
 	for file, rec := range map[string]Record{"record_v1_put.hex": samplePut, "record_v1_delete.hex": sampleDel} {

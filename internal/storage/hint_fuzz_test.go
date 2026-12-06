@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// FuzzDecodeHint (DD 3.4, "Fuzz-тестування") checks that the hint reader
+// FuzzDecodeHint (DD 3.4, "Fuzz-тестування"; DD 2.2.2, DD 2.4.6) checks that the hint reader
 // never panics, never allocates from a claimed length, rejects only with
 // ErrBadHint, and that a hint it trusts re-encodes to the same bytes.
 //

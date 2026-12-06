@@ -173,6 +173,22 @@ func TestClassifyStop_Errors(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
+// TestClassifyStop_StreamedReadErrorIsAnError: a read that fails while the
+// CRC of a record longer than the window is streamed is an I/O error, not a
+// verdict, though a valid header was already seen.
+func TestClassifyStop_StreamedReadErrorIsAnError(t *testing.T) {
+	t.Parallel()
+	big, err := Encode(Record{Type: TypePut, Key: []byte("big"), Value: bytes.Repeat([]byte("v"), 4096)})
+	require.NoError(t, err)
+	data := append([]byte("junk"), big...)
+	const chunk = 64
+	// The first window (chunk+HeaderSize bytes from offset 1) reads fine;
+	// the streamed CRC reads past it and fails.
+	r := failingReaderAt{data: data, failFrom: 1 + chunk + 2*HeaderSize}
+	_, err = classifyStop(r, 0, int64(len(data)), chunk)
+	require.ErrorIs(t, err, errHintRead)
+}
+
 func TestStopClass_String(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "torn tail", TornTail.String())

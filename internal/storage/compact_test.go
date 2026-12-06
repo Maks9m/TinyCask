@@ -61,8 +61,9 @@ func TestStore_CompactScannerReadsSealedFile(t *testing.T) {
 	require.ErrorIs(t, err, ErrFileNotFound)
 }
 
-// TestStore_CompactScannerStopsAfterDrop: a scan racing Drop fails with
-// ErrFileNotFound instead of reading a closed handle (ARCHITECTURE §6).
+// TestStore_CompactScannerStopsAfterDrop (DD 2.3.2.5): a scan racing Drop
+// fails with ErrFileNotFound instead of reading a closed handle
+// (ARCHITECTURE §6).
 func TestStore_CompactScannerStopsAfterDrop(t *testing.T) {
 	s, _, _ := newCompactStore(t)
 	sc, _, err := s.NewFileScanner(1, ScanOptions{})

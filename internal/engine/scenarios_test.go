@@ -150,7 +150,7 @@ func TestEngine_StatsCountsFiles(t *testing.T) {
 	assert.Equal(t, st.DataFiles, e.Stats().DataFiles)
 }
 
-// TestEngine_SameKeyWritersMatchLog (DD 3.2; catches sabotage 12 in most
+// TestEngine_SameKeyWritersMatchLog (DD 2.3.1.5, DD 3.2; catches sabotage 12 in most
 // runs, as a backstop to TestHook_AfterAppendSameKeyPuts): writers walk the
 // same keys in step, so the writes of every key race. KeyDir must point at
 // each key's last record in the log, and a restart must give the same state.

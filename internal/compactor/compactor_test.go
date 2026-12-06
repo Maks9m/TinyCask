@@ -203,6 +203,21 @@ func TestCompactor_SwapsInBatchesOfAtMost1024(t *testing.T) {
 	assert.Equal(t, []int{index.MaxBatch, index.MaxBatch, 5}, w.sizes)
 }
 
+// TestCompactor_SwapsExactlyOneFullBatch (DD 2.5.5): exactly index.MaxBatch
+// keys take one batch, with no empty batch after it.
+func TestCompactor_SwapsExactlyOneFullBatch(t *testing.T) {
+	f := newFixture(t)
+	for i := range index.MaxBatch {
+		f.put(fmt.Sprintf("k%05d", i), "v")
+	}
+	job := f.job()
+	w := &batchWatcher{KeyDir: f.kd}
+	job.Index = w
+	_, err := Run(context.Background(), job)
+	require.NoError(t, err)
+	assert.Equal(t, []int{index.MaxBatch}, w.sizes)
+}
+
 // TestCompactor_RejectsBadJobs (DD 2.5.1): the window must be non-empty,
 // name each file once and lie below the output; a bad job touches nothing.
 func TestCompactor_RejectsBadJobs(t *testing.T) {
@@ -215,6 +230,10 @@ func TestCompactor_RejectsBadJobs(t *testing.T) {
 		"input twice":     {Store: f.store, Index: f.kd, Output: 2, Inputs: []uint32{1, 1}},
 		"empty window":    {Store: f.store, Index: f.kd, Output: 2},
 		"no store":        {Index: f.kd, Output: 2, Inputs: []uint32{1}},
+		"no index":        {Store: f.store, Output: 2, Inputs: []uint32{1}},
+		"interval at output": {
+			Store: f.store, Index: f.kd, Output: 2, Interval: storage.Interval{Lo: 1, Hi: 2}, Inputs: []uint32{1},
+		},
 	} {
 		_, err := Run(context.Background(), bad)
 		require.Error(t, err, name)

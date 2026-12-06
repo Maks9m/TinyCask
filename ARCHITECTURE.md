@@ -193,7 +193,7 @@ Delete is a commit-path request (§5.1) with a tombstone frame. Its precondition
 
 `engine/recovery.go`. Nothing on disk changes before step 5.
 
-1. `MkdirAll(dir)`; if it created the directory, `SyncDir(parent)`. Take `LOCK` (held → `ErrLocked`).
+1. `MkdirAll(dir)`, then `SyncDir` the parent of every directory on the path, existing ones included: an earlier `Open` may have created them and failed or crashed before its sync, and nothing on disk tells which (DD 2.7.2). Take `LOCK` (held → `ErrLocked`).
 2. `List` → `planRecovery` (DD 2.4.2):
    - parse names (malformed → `ErrCorrupt` wrapping `storage.ErrBadFileName`);
    - a data file is **superseded** if a `compact_` file with a higher ID has an interval that contains its interval (for equal intervals the higher ID wins). Containment is transitive, so it does not matter whether the superseding output itself survives;
@@ -229,20 +229,20 @@ Compactor side (`compactor.Run`), no writer lock held:
    - a PUT iff `KeyDir.Get(key)` equals exactly this record's `(FileID, ValueOffset)`: add a hint entry and a pending swap `(key, From = old entry, To = copy)`;
    - a tombstone iff its key is absent from KeyDir **and** the window has no clean predecessors (DD 2.5.2): add a hint entry, no swap;
    - drop everything else. Test hook `afterCopy`. An empty output is still committed: its name records that it supersedes the window.
-3. `Sync` the output, `Rename` to `.data`, `SyncDir`. From this instant the output supersedes the window on disk.
+3. Unless the policy is `always`, `Store.SyncActive()` (`Job.SyncActive`): the copy dropped every record that KeyDir shows replaced, and the replacing record may lie unsynced in the active segment, which a step does not roll and a full merge's writes land in. Without this fsync a power loss after the commit could lose the newer record while the old one is already unreachable (DD 2.7.1). Under `always` KeyDir points only at synced records. Then `Sync` the output, `Rename` to `.data`, `SyncDir`. From this instant the output supersedes the window on disk.
 4. Write the `.hint.tmp` from the `HintWriter`, `Sync`, `Rename` to `.hint`, `SyncDir`. A non-sync failure here removes the `.hint.tmp` and continues without a hint (DD 2.5.4).
 5. `Store.Register` the output as a sealed file. Its ID may be above the active segment's; the Store orders it by interval (§6).
 6. Swap the index with `KeyDir.UpdateIfBatch` in batches of ≤ 1024 keys, on an exact `(FileID, ValueOffset)` match with `From` (DD 2.5.5). The old condition `FileID < M` would be wrong: a step does not roll, so the active segment's ID may be below `M`. The compactor sums the record sizes of the swaps that applied. Test hook `afterSwap`.
 7. `Store.Drop(window)` (after this, readers holding an old entry get `ErrFileNotFound` and retry), delete the window's files and their hints in any order, `SyncDir`. Back in the engine, under the writer lock: the output's counters get `Size` = its size, `Live` += the swapped bytes, `Tomb` = the copied tombstone bytes; the window's counters are deleted; `diskBytes` is recomputed.
 
-Failure handling (DD 2.5.7): a failed `Sync`/`SyncDir` anywhere makes the store refuse writes, which makes the engine read-only (§6). Any other error or a context cancellation before step 3 deletes the `.tmp` and leaves everything as it was.
+Failure handling (DD 2.5.7): a failed `Sync`/`SyncDir` anywhere makes the store refuse writes, which makes the engine read-only (§6). Any other error or a context cancellation before step 3 deletes the `.tmp` and leaves everything as it was. After step 3, a failed `Register` or swap also makes the store refuse writes (`Store.Damage`): the output supersedes the window on disk but is not served, and a later step could write an output nested in it with a higher ID, which recovery rejects. A reopen brings memory and disk back in step. A failed remove of an input does not: recovery removes leftovers.
 
 Why it is safe (rules in DD 2.5, "safety invariants"):
 - The output takes its window's place in replay order and keeps the records in their original order, so the records that survive are a subsequence of the log in the same order.
 - A tombstone is dropped only when no older PUT of its key can survive outside the window: the key has a newer live PUT, or the window has clean predecessors (every older PUT of the key is in the window and is dropped with it).
 - Writes during a merge go to the active segment, which comes after every window in replay order, and the exact-match swap never touches a key changed after its copy.
 - The interval is in the output's name, so the data and the supersession become durable with one rename; recovery removes whatever is left of the window.
-- The output is fsynced before the rename, because after the rename the inputs may be deleted.
+- The output is fsynced before the rename, because after the rename the inputs may be deleted; so is the active segment, because a dropped record's replacement may lie there.
 - A hint is trusted only if its ID and interval match the name and it tiles the data file exactly, so a stale or partial hint is never used.
 
 Window selection (`engine/window.go`): `selectWindow` is a pure function over the sealed files' `(Size, Live, Tomb)` in replay order, the budget `CompactMaxBytes` and the ratio `CompactRatio`. It tries every contiguous window (quadratic in the number of sealed files, which is small), computes `R(W)` with or without tombstones depending on clean predecessors (a prefix check), keeps the admissible windows of DD 2.5.8, and returns the one with the largest `R(W)`, then the smallest total size, then the oldest.
@@ -300,8 +300,9 @@ All rules: **DD 2.7** (table, prefix bound, fsync points, fatal fsync). Where ea
 | segment before sealing | `Store.Roll` → seal |
 | file recovered at startup | `Store.Register` → seal (§5.4 step 5) |
 | truncated torn tail | §5.4 step 5 |
+| active segment before a merge commits | §5.5 step 3 (not under `always`) |
 | compaction output, hint | §5.5 steps 3–4 |
-| directory after create/rename/delete | `Store.syncDir` after each namespace change; `Open` syncs the parent of a new data directory |
+| directory after create/rename/delete | `Store.syncDir` after each namespace change; every `Open` syncs the parent of each directory on the data directory's path (§5.4 step 1) |
 | Close | §5.7 |
 
 Appends are one unbuffered `Write` per record, so an acknowledged write always survives a process crash. An fsync error is never retried: the store is marked damaged and the engine becomes read-only.

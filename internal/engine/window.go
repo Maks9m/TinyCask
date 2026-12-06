@@ -97,6 +97,7 @@ func (e *Engine) windowJobLocked(window []storage.FileName, clean bool, output u
 		Interval:          window[0].Interval().Union(window[len(window)-1].Interval()),
 		Inputs:            ids,
 		CleanPredecessors: clean,
+		SyncActive:        e.opts.Sync != SyncAlways,
 		AfterCopy:         e.opts.afterCopy,
 		AfterSwap:         e.opts.afterSwap,
 	}

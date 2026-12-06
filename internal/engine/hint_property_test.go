@@ -27,7 +27,8 @@ func propKeyDir(e *Engine) (map[string]index.Entry, int64) {
 	return out, e.liveBytes.Load()
 }
 
-// TestProperty_HintKeyDirEqualsFullScan is DD 3.4 property 7: on random
+// TestProperty_HintKeyDirEqualsFullScan is DD 3.4 property 7 (DD 2.2.2,
+// DD 2.4.6): on random
 // histories of PUT, DELETE, full merges and merges of random windows over
 // several runs (so several outputs, some holding tombstones), the KeyDir
 // and file counters Open builds from hint files equal the ones a full scan

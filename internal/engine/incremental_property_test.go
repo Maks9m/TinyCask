@@ -86,7 +86,7 @@ func drawRestart(rt *rapid.T, fsys *simfs.SimFS) {
 	}
 }
 
-// TestProperty_IncrementalAnyWindow is DD 3.4 property 9: for a random
+// TestProperty_IncrementalAnyWindow is DD 3.4 property 9 (DD 2.5): for a random
 // history and any window, with or without clean predecessors, a merge does
 // not change Get's answer for any key and no deleted key comes back; the
 // file counters equal a recount from the files; and the same holds after a
@@ -220,7 +220,7 @@ func TestProperty_WindowPolicyIsOptimal(t *testing.T) {
 }
 
 // TestProperty_IncrementalStepsTerminate is the engine half of DD 3.4
-// property 10: after a random history, CompactStep repeated without new
+// property 10 (DD 2.5.8): after a random history, CompactStep repeated without new
 // writes ends; every step writes at most (1−r)/r bytes per byte it frees,
 // i.e. its output is at most (1−r) of its window; and the answers to Get
 // never change.

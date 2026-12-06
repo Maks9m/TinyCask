@@ -1,0 +1,115 @@
+# 2026/12/05 23:45:44.767350 [TestModel_EngineMatchesModel] [rapid] draw sync: 0
+# 2026/12/05 23:45:44.767388 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:45:44.767397 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:45:44.767405 [TestModel_EngineMatchesModel] [rapid] draw key limit: 0
+# 2026/12/05 23:45:44.767413 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 0
+# 2026/12/05 23:45:44.767427 [TestModel_EngineMatchesModel] [rapid] draw open fault op: "syncdir"
+# 2026/12/05 23:45:44.767438 [TestModel_EngineMatchesModel] [rapid] draw open fault call: 1
+# 2026/12/05 23:45:44.767700 [TestModel_EngineMatchesModel] [rapid] draw runs: 2
+# 2026/12/05 23:45:44.767707 [TestModel_EngineMatchesModel] [rapid] draw steps: 1
+# 2026/12/05 23:45:44.767715 [TestModel_EngineMatchesModel] [rapid] draw step: 5
+# 2026/12/05 23:45:44.767754 [TestModel_EngineMatchesModel] [rapid] draw restart: 0
+# 2026/12/05 23:45:44.767813 [TestModel_EngineMatchesModel] [rapid] draw sync: 1
+# 2026/12/05 23:45:44.767820 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:45:44.767827 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:45:44.767834 [TestModel_EngineMatchesModel] [rapid] draw key limit: 1
+# 2026/12/05 23:45:44.767841 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 0
+# 2026/12/05 23:45:44.767859 [TestModel_EngineMatchesModel] [rapid] draw open fault op: "mkdir"
+# 2026/12/05 23:45:44.767874 [TestModel_EngineMatchesModel] [rapid] draw open fault call: 1
+# 2026/12/05 23:45:44.768117 [TestModel_EngineMatchesModel] [rapid] draw steps: 1
+# 2026/12/05 23:45:44.768125 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:45:44.768131 [TestModel_EngineMatchesModel] [rapid] draw key: 0
+# 2026/12/05 23:45:44.768138 [TestModel_EngineMatchesModel] [rapid] draw delete: false
+# 2026/12/05 23:45:44.768144 [TestModel_EngineMatchesModel] [rapid] draw value class: 0
+# 2026/12/05 23:45:44.768200 [TestModel_EngineMatchesModel] [rapid] draw restart: 0
+# 2026/12/05 23:45:44.768253 [TestModel_EngineMatchesModel] [rapid] draw sync: 0
+# 2026/12/05 23:45:44.768262 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:45:44.768270 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:45:44.768275 [TestModel_EngineMatchesModel] [rapid] draw key limit: 0
+# 2026/12/05 23:45:44.768285 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 1
+# 2026/12/05 23:45:44.768488 [TestModel_EngineMatchesModel] recovered state {} is none of the 1 allowed (power loss true, durable 1 of 1): want one of [{k0:}]
+# 
+v0.4.8#10825239806224923182
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x9867f1f40f739
+0x9
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x6b74f03291620
+0x5
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1

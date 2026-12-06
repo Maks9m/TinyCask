@@ -353,6 +353,45 @@ func TestReadOnly_CompactFileIDsExhausted(t *testing.T) {
 	assert.Equal(t, before, dataFiles(t, fsys, testDir), "no file was created or removed")
 }
 
+// TestCompactStep_UsesTheLastFileID (DD 2.1, Storage item 7): math.MaxUint32
+// itself is a valid ID; a step may take it for its output, and only the
+// next reservation finds no ID left.
+func TestCompactStep_UsesTheLastFileID(t *testing.T) {
+	fsys := simfs.New()
+	writeDataFile(t, fsys, testDir, storage.SegmentName(math.MaxUint32-2), true,
+		putRec("old", "v"), putRec("old", "v"), putRec("old", "w"))
+	e := openFor(t, fsys, testOptions(limits{}))
+	require.Equal(t, uint32(math.MaxUint32-1), activeID(t, e))
+
+	ran, err := e.CompactStep(context.Background())
+	require.NoError(t, err)
+	require.True(t, ran)
+	assert.Contains(t, dataFiles(t, fsys, testDir),
+		storage.CompactFile(storage.Interval{Lo: math.MaxUint32 - 2, Hi: math.MaxUint32 - 2}, math.MaxUint32).String())
+	assertValue(t, e, "old", "w")
+	assert.False(t, e.Stats().ReadOnly)
+}
+
+// TestReadOnly_StepFileIDsExhausted (DD 2.1, Storage item 7): a step that
+// finds a window but no ID for its output makes the engine read-only before
+// touching any file, like Compact.
+func TestReadOnly_StepFileIDsExhausted(t *testing.T) {
+	fsys := simfs.New()
+	// Two of the three records are stale: the file is a window (DD 2.5.8).
+	writeDataFile(t, fsys, testDir, storage.SegmentName(math.MaxUint32-1), true,
+		putRec("old", "v"), putRec("old", "v"), putRec("old", "w"))
+	e := openFor(t, fsys, testOptions(limits{}))
+	before := dataFiles(t, fsys, testDir)
+
+	ran, err := e.CompactStep(context.Background())
+	assert.False(t, ran)
+	requireOnlyEngineError(t, err, ErrReadOnly)
+	require.ErrorIs(t, err, storage.ErrIDsExhausted)
+	assert.True(t, e.Stats().ReadOnly)
+	assertValue(t, e, "old", "w")
+	assert.Equal(t, before, dataFiles(t, fsys, testDir), "no file was created or removed")
+}
+
 // TestReadOnly_DropSyncDirFailureIsSeenAtOnce (ARCHITECTURE §6): a Drop
 // whose SyncDir fails damages the store outside any engine write path, and
 // Stats().ReadOnly reports it at once because it reads the store.

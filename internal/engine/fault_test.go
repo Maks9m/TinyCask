@@ -17,6 +17,9 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
+// TestFault_FailedAppendIsRolledBack (DD 2.3.1.7): a failed or short append
+// is truncated away; the key keeps its old state and the engine stays
+// writable.
 func TestFault_FailedAppendIsRolledBack(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -162,19 +165,19 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 	tests := []struct {
 		name    string
 		op      simfs.Op
+		nth     int
 		wantErr error
 	}{
-		{"list", simfs.OpList, ErrCorrupt}, // catch-all, DD 2.3.3.4
-		{"create first segment", simfs.OpCreate, ErrCorrupt},
-		{"sync directory", simfs.OpSyncDir, ErrReadOnly},
+		{"list", simfs.OpList, 1, ErrCorrupt}, // catch-all, DD 2.3.3.4
+		{"create first segment", simfs.OpCreate, 1, ErrCorrupt},
+		// The parent syncs come first; this one is the active segment's.
+		{"sync directory", simfs.OpSyncDir, openParentSyncs + 1, ErrReadOnly},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
-			// The directory exists, so the faults hit recovery's List and the
-			// active segment's SyncDir, not the directory creation.
 			require.NoError(t, fsys.MkdirAll(testDir))
-			fsys.FailNth(tc.op, 1, nil)
+			fsys.FailNth(tc.op, tc.nth, nil)
 
 			_, err := Open(fsys, testDir, testOptions(limits{}))
 			require.ErrorIs(t, err, simfs.ErrInjected)
@@ -202,13 +205,29 @@ func TestFault_RegisterSyncFails(t *testing.T) {
 	h.check(t, reopen(t, fsys, fsys, testDir, testOptions(limits{})))
 }
 
-// TestFault_CreateDirectory: a failed fsync of a new data directory's parent
-// fails Open before LOCK is taken (DD 2.4.1, DD 2.7.3).
+// TestFault_CreateDirectory: a failed MkdirAll, or a failed fsync of the
+// parent of either directory on the path, fails Open before LOCK is taken
+// (DD 2.4.1, DD 2.7.3).
 func TestFault_CreateDirectory(t *testing.T) {
-	for _, op := range []simfs.Op{simfs.OpList, simfs.OpMkdirAll, simfs.OpSyncDir} {
-		t.Run(string(op), func(t *testing.T) {
+	tests := []struct {
+		name   string
+		op     simfs.Op
+		nth    int
+		exists bool // the data directory is already there
+	}{
+		{"mkdir", simfs.OpMkdirAll, 1, false},
+		{"sync parent of data dir", simfs.OpSyncDir, 1, false},
+		{"sync root", simfs.OpSyncDir, openParentSyncs, false},
+		// An existing directory's parent is synced too (DD 2.7.2).
+		{"sync parent of existing data dir", simfs.OpSyncDir, 1, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
-			fsys.FailNth(op, 1, nil)
+			if tc.exists {
+				require.NoError(t, fsys.MkdirAll(testDir))
+			}
+			fsys.FailNth(tc.op, tc.nth, nil)
 
 			_, err := Open(fsys, testDir, testOptions(limits{}))
 			requireTranslatedIO(t, err, simfs.ErrInjected)
@@ -309,7 +328,7 @@ func checkTornPutGone(tb testing.TB, fsys *simfs.SimFS, opts Options, h *history
 	h.check(tb, e)
 }
 
-// TestCrash_PartialWriteProcessCrash (DD 3.3 scenario 1): a torn Put, then a
+// TestCrash_PartialWriteProcessCrash (DD 3.3 scenario 1, DD 2.4.4): a torn Put, then a
 // process crash that keeps every byte of the torn record that landed.
 func TestCrash_PartialWriteProcessCrash(t *testing.T) {
 	for _, tp := range tearPoints() {
@@ -323,7 +342,7 @@ func TestCrash_PartialWriteProcessCrash(t *testing.T) {
 	}
 }
 
-// TestCrash_PartialWritePowerLoss (DD 3.3 scenario 1 with item 4): under
+// TestCrash_PartialWritePowerLoss (DD 3.3 scenario 1 with item 4, DD 2.4.4): under
 // sync=always, a torn Put and then a power loss that keeps part of the torn
 // record. Everything acknowledged was synced, so only torn bytes are at risk;
 // a recovery that kept the tail would fail here.
@@ -352,8 +371,9 @@ func TestCrash_PartialWritePowerLoss(t *testing.T) {
 	}
 }
 
-// TestFault_NoSpace is design-doc scenario 3: a write that does not fit on a
-// nearly full disk fails cleanly and leaves the engine fully usable.
+// TestFault_NoSpace is DD 3.3 scenario 3 (DD 2.3.1.7, DD 2.3.3.3): a write
+// that does not fit on a nearly full disk fails cleanly and leaves the
+// engine fully usable.
 func TestFault_NoSpace(t *testing.T) {
 	const (
 		quota      = 1_000_000 // 1 MB
@@ -391,7 +411,7 @@ func TestFault_NoSpace(t *testing.T) {
 	h.check(t, reopen(t, fsys, fsys, testDir, opts))
 }
 
-// TestCrash_PowerLoss drops unsynced bytes on restart. sync=always loses no
+// TestCrash_PowerLoss (DD 2.7.1) drops unsynced bytes on restart. sync=always loses no
 // acked write; sync=never may lose a suffix but recovers an exact prefix.
 func TestCrash_PowerLoss(t *testing.T) {
 	t.Run("sync=always keeps every acknowledged write", func(t *testing.T) {

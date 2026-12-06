@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -312,34 +311,17 @@ func (e *Engine) timestamp() uint64 {
 }
 
 // createDir creates dir and any missing parents, then syncs the parent of
-// every directory it created so the new entries survive a power loss
-// (DD 2.4.1, DD 2.7.2). An existing dir is left alone.
+// every directory on the path, so each entry survives a power loss
+// (DD 2.4.1, DD 2.7.2). It does so on every Open, the directories already
+// there included: an earlier Open may have created them and failed or
+// crashed before its sync, and nothing on disk tells which.
 func createDir(fsys vfs.FS, dir string) error {
-	var created []string
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-		_, err := fsys.List(d)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("engine: create directory %s: %w", dir, err)
-		}
-		created = append(created, d)
-		if parent := filepath.Dir(d); parent == d {
-			break // a missing root: nothing above it to sync
-		}
-	}
-	if len(created) == 0 {
-		return nil
-	}
 	if err := fsys.MkdirAll(dir); err != nil {
 		return fmt.Errorf("engine: create directory %s: %w", dir, err)
 	}
-	for _, d := range created {
-		if parent := filepath.Dir(d); parent != d {
-			if err := fsys.SyncDir(parent); err != nil {
-				return fmt.Errorf("engine: sync directory %s after creating %s: %w", parent, d, err)
-			}
+	for d := filepath.Clean(dir); filepath.Dir(d) != d; d = filepath.Dir(d) {
+		if err := fsys.SyncDir(filepath.Dir(d)); err != nil {
+			return fmt.Errorf("engine: sync directory %s, the parent of %s: %w", filepath.Dir(d), d, err)
 		}
 	}
 	return nil
