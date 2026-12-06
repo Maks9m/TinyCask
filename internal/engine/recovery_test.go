@@ -128,6 +128,9 @@ func TestRecover_DeletesTmpFiles(t *testing.T) {
 	assert.Equal(t, []string{lockFileName, seg(1).String(), seg(6).String()}, mustList(t, fsys, testDir))
 }
 
+// TestRecover_SupersedeRule (DD 2.4.2): an output supersedes every file
+// whose interval it contains, so neither old values nor deleted keys come
+// back.
 func TestRecover_SupersedeRule(t *testing.T) {
 	fsys := simfs.New()
 	// Hand-built: two full merges, the second containing the first, with
@@ -241,8 +244,9 @@ func TestRecover_MalformedFileNameFailsOpen(t *testing.T) {
 	assert.Equal(t, before, snapshot(t, fsys, testDir))
 }
 
-// TestOpen_SyncsParentOfCreatedDirectory (DD 2.4.1): every directory Open
-// creates is made durable by syncing its parent; an existing one is not.
+// TestOpen_SyncsParentOfCreatedDirectory (DD 2.4.1, DD 2.7.2): every Open
+// syncs the parent of each directory on the data directory's path, the
+// ones it created and the ones already there.
 func TestOpen_SyncsParentOfCreatedDirectory(t *testing.T) {
 	rec := &syncDirRecorder{FS: simfs.New()}
 	e, err := Open(rec, testDir, testOptions(limits{}))
@@ -255,7 +259,34 @@ func TestOpen_SyncsParentOfCreatedDirectory(t *testing.T) {
 	e, err = Open(rec, testDir, testOptions(limits{}))
 	require.NoError(t, err)
 	require.NoError(t, e.Close())
-	assert.Equal(t, []string{testDir}, rec.synced, "an existing directory needs no parent sync")
+	assert.Equal(t, []string{"/db", "/", testDir}, rec.synced,
+		"existing directories get their parents synced too: an earlier Open may have created them unsynced")
+}
+
+// TestCrash_DirectoryCreatedByFailedOpenIsSynced (DD 2.7.2, found by DD 3.4
+// property 1): an Open that creates the data directory and fails before
+// syncing its parent leaves the directory unsynced. The next Open must sync
+// it, or a power loss erases the directory with every acknowledged write.
+func TestCrash_DirectoryCreatedByFailedOpenIsSynced(t *testing.T) {
+	for nth := 1; nth <= openParentSyncs; nth++ {
+		t.Run(fmt.Sprintf("parent sync %d fails", nth), func(t *testing.T) {
+			fsys := simfs.New()
+			fsys.FailNth(simfs.OpSyncDir, nth, nil)
+			_, err := Open(fsys, testDir, testOptions(limits{}))
+			require.ErrorIs(t, err, simfs.ErrInjected)
+
+			opts := testOptions(limits{})
+			opts.Sync = SyncAlways
+			e, err := Open(fsys, testDir, opts)
+			require.NoError(t, err)
+			require.NoError(t, e.Put([]byte("k"), []byte("v")))
+			fsys.Crash()
+			require.Error(t, e.Close())
+			fsys.Restart(simfs.LoseUnsynced)
+
+			assertValue(t, reopen(t, fsys, fsys, testDir, testOptions(limits{})), "k", "v")
+		})
+	}
 }
 
 // syncDirRecorder records SyncDir calls in order. Not safe for concurrent use.
@@ -495,7 +526,8 @@ func TestReopen_LoweredLimits(t *testing.T) {
 	h.check(t, reopen(t, fsys, fsys, testDir, testOptions(lowered)))
 }
 
-// TestReopen_RaisedLimits is DD 3.3 scenario 6, second half: a 1.5 MiB value
+// TestReopen_RaisedLimits is DD 3.3 scenario 6, second half (DD 2.2.1,
+// DD 2.8.2): a 1.5 MiB value
 // written under a 2 MiB limit stays readable after a reopen with the default
 // 1 MiB limit, which then refuses new values above 1 MiB.
 func TestReopen_RaisedLimits(t *testing.T) {

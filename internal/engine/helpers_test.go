@@ -28,6 +28,9 @@ import (
 const (
 	testDir         = "/db/data"
 	testSegmentSize = 4 << 10 // 4 KiB: rolls after a handful of records
+	// openParentSyncs is how many SyncDir calls every Open makes before it
+	// takes LOCK: the parents of /db/data and /db (DD 2.7.2).
+	openParentSyncs = 2
 )
 
 // seedFlag seeds randomized tests; re-run with -seed=<logged seed>.

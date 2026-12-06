@@ -82,6 +82,7 @@ func TestReadRequest_ProtocolErrors(t *testing.T) {
 	lim := DefaultLimits()
 	tests := []struct{ name, in string }{
 		{"bad array length", "*x\r\n"},
+		{"empty array length", "*\r\n"},
 		{"plus sign", "*+1\r\n$4\r\nPING\r\n"},
 		{"array length overflow", "*99999999999999999999\r\n"},
 		{"header too long", "*000000000000000000000001\r\n"},
@@ -101,6 +102,26 @@ func TestReadRequest_ProtocolErrors(t *testing.T) {
 			assert.NotEmpty(t, protocolDetail(err))
 		})
 	}
+}
+
+// TestReadRequest_BulkLargerThanChunk (DD 2.8.2, ARCHITECTURE §9): a bulk
+// longer than the read chunk is read whole, the buffer growing as it fills.
+func TestReadRequest_BulkLargerThanChunk(t *testing.T) {
+	t.Parallel()
+	value := strings.Repeat("v", 2*bulkChunk+5)
+	got, err := parseAll(encode(args("SET", "k", value)), DefaultLimits())
+	require.ErrorIs(t, err, io.EOF, "parseAll stops at the clean end of the input")
+	require.Len(t, got, 1)
+	assert.Equal(t, args("SET", "k", value), got[0])
+}
+
+// TestPrintable_KeepsOnlyPrintableASCII: error details keep ' ' through '~'
+// and replace every other byte with '?', so a reply stays one line.
+func TestPrintable_KeepsOnlyPrintableASCII(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, " a~", printable(" a~"))
+	assert.Equal(t, "??", printable("\x1f\x7f"))
+	assert.Len(t, printable(strings.Repeat("x", maxDetail+10)), maxDetail)
 }
 
 // Each limit is accepted at its value and rejected one above (ARCHITECTURE §9).

@@ -63,6 +63,8 @@ func TestInterval_Relations(t *testing.T) {
 	assert.Equal(t, "[3, 5]", a.String())
 }
 
+// TestFileName_RoundTrip (DD 2.1, Storage items 4 and 8): every segment and
+// interval name parses back to the same FileName.
 func TestFileName_RoundTrip(t *testing.T) {
 	t.Parallel()
 	ids := []uint32{0, 1, 9, 10, 123456789, math.MaxUint32 - 1, math.MaxUint32}

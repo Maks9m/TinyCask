@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -41,6 +42,32 @@ func appendFrame(tb testing.TB, s *Store, frame []byte, wantID uint32) int64 {
 }
 
 func segPath(dir string, id uint32) string { return filepath.Join(dir, SegmentName(id)) }
+
+// TestStore_DamageRefusesWrites (DD 2.5.7): Damage keeps the cause, adds
+// ErrStoreDamaged, and makes every later write fail without touching the
+// disk, while reads go on.
+func TestStore_DamageRefusesWrites(t *testing.T) {
+	t.Parallel()
+	s, ffs, _ := newTestStore(t)
+	require.NoError(t, s.CreateActive(1))
+	frame := testFrame(t, "k", 4)
+	off := appendFrame(t, s, frame, 1)
+
+	cause := errors.New("register failed")
+	err := s.Damage(cause)
+	require.ErrorIs(t, err, ErrStoreDamaged)
+	require.ErrorIs(t, err, cause)
+	assert.False(t, s.Writable())
+
+	mark := len(ffs.Log())
+	_, _, err = s.Append(frame)
+	require.ErrorIs(t, err, ErrStoreDamaged)
+	require.ErrorIs(t, s.SyncActive(), ErrStoreDamaged)
+	assert.Empty(t, opsSince(ffs, mark), "a damaged store touches no file")
+	got, err := s.ReadAt(1, off, int64(len(frame)))
+	require.NoError(t, err)
+	assert.Equal(t, frame, got)
+}
 
 func TestStore_AppendThenReadAtSeesBytesImmediately(t *testing.T) {
 	t.Parallel()

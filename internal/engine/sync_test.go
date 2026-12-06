@@ -66,6 +66,9 @@ func TestSync_AlwaysSyncsBeforeReturning(t *testing.T) {
 	assertActiveSynced(t, e, fsys)
 }
 
+// TestSync_AlwaysFailedSyncMakesReadOnly (DD 2.7.3): under SyncAlways a
+// failed batch fsync makes the engine read-only and the write is not
+// applied in memory.
 func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
@@ -90,6 +93,8 @@ func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, e.Delete([]byte("k")), ErrReadOnly)
 }
 
+// TestSync_NeverSyncsOnlyOnRollAndClose (DD 2.7): under SyncNever appends
+// are fsynced only when a roll seals their segment and at Close.
 func TestSync_NeverSyncsOnlyOnRollAndClose(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
@@ -185,7 +190,7 @@ func TestSync_IntervalFailedSyncMakesReadOnly(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs.String(), "background fsync failed"))
 }
 
-// TestSync_IntervalBoundsPowerLoss: a power loss keeps everything written
+// TestSync_IntervalBoundsPowerLoss (DD 2.7.1): a power loss keeps everything written
 // before the last tick and drops what came after it.
 func TestSync_IntervalBoundsPowerLoss(t *testing.T) {
 	fsys := simfs.New()

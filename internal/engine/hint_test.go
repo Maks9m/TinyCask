@@ -453,7 +453,7 @@ func TestFault_CompactHint(t *testing.T) {
 		{"short write", simfs.OpWrite, hintWrite, 40, false},
 		{"close", simfs.OpClose, 2, 0, false},
 		{"rename", simfs.OpRename, 2, 0, false},
-		{"sync", simfs.OpSync, 3, 0, true},
+		{"sync", simfs.OpSync, 4, 0, true}, // after the roll's, the active segment's and the output's
 		{"syncdir after rename", simfs.OpSyncDir, 3, 0, true},
 	}
 	for _, c := range cases {

@@ -329,6 +329,9 @@ func TestEngine_CloseIsIdempotentAndFinal(t *testing.T) {
 	assert.Equal(t, 1, e.Stats().Keys, "Stats keeps reporting the final state")
 }
 
+// TestEngine_GetDetectsCorruptIndex (DD 2.3.2.4): Get checks that the
+// record it reads is a PUT of the asked key with a valid CRC, so a KeyDir
+// entry pointing elsewhere gives ErrCorrupt, never foreign bytes.
 func TestEngine_GetDetectsCorruptIndex(t *testing.T) {
 	e, _ := openSim(t)
 	require.NoError(t, e.Put([]byte("a"), []byte("aaaa")))

@@ -240,7 +240,7 @@ func TestWindow_EmptyOutputIsCommitted(t *testing.T) {
 	reopenBothWays(t, e, sim, opts, h)
 }
 
-// TestWindow_SwapMovesCounters (DD 2.5.5): after a step the output's
+// TestWindow_SwapMovesCounters (DD 2.5.5, DD 2.5.8): after a step the output's
 // counters hold its size, the swapped Live bytes and the kept tombstones,
 // the window's counters are gone, and the sum of Live is liveBytes.
 func TestWindow_SwapMovesCounters(t *testing.T) {

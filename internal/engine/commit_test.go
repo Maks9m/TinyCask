@@ -205,7 +205,7 @@ func TestCommit_GroupSharesOneFsync(t *testing.T) {
 	checkInvariants(t, fsys, testDir, e)
 }
 
-// TestCommit_GroupCapsAt128Requests (ARCHITECTURE §5.1 step 3).
+// TestCommit_GroupCapsAt128Requests (DD 2.3.1.4, ARCHITECTURE §5.1 step 3).
 func TestCommit_GroupCapsAt128Requests(t *testing.T) {
 	fsys := simfs.New()
 	opts := commitOptions(SyncAlways)
@@ -232,7 +232,7 @@ func TestCommit_GroupCapsAt128Requests(t *testing.T) {
 	h.check(t, e)
 }
 
-// TestCommit_GroupCapsAt4MiB (ARCHITECTURE §5.1 step 3): three 1 MiB frames
+// TestCommit_GroupCapsAt4MiB (DD 2.3.1.4, ARCHITECTURE §5.1 step 3): three 1 MiB frames
 // fit in 4 MiB, a fourth would not.
 func TestCommit_GroupCapsAt4MiB(t *testing.T) {
 	fsys := simfs.New()

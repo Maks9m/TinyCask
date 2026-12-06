@@ -27,6 +27,8 @@ func TestFault_HintRecoveryRead(t *testing.T) {
 	}{
 		// Open #1 sizes compact_M.data, Open #2 is the hint.
 		{"open hint", simfs.OpOpen, 2, 0, false},
+		// Size #1 sizes compact_M.data, Size #2 the hint.
+		{"size hint", simfs.OpSize, 2, 0, false},
 		{"readat fails", simfs.OpReadAt, 1, 0, false},
 		{"readat fails with a prefix", simfs.OpReadAt, 1, 5, false},
 		{"readat short without error", simfs.OpReadAt, 1, 5, true},
@@ -119,7 +121,11 @@ func TestFault_HintRecoveryRemoveRejected(t *testing.T) {
 			rewriteFile(t, sim, path, bad)
 			before := snapshot(t, sim, testDir)
 
-			sim.FailNth(op, 1, nil)
+			nth := 1
+			if op == simfs.OpSyncDir {
+				nth += openParentSyncs // after the parent syncs of createDir
+			}
+			sim.FailNth(op, nth, nil)
 			e, err := Open(sim, testDir, opts)
 			require.Error(t, err)
 			assert.Nil(t, e)
