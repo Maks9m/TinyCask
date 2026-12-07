@@ -38,6 +38,13 @@ type Job struct {
 	// otherwise a tombstone of a key absent from KeyDir is kept (DD 2.5.2).
 	// A full merge always has it.
 	CleanPredecessors bool
+	// SyncActive makes the merge fsync the active segment before its commit
+	// (DD 2.5.3). A PUT or tombstone is dropped when KeyDir points at a newer
+	// record, which may lie unsynced in the active segment; without the
+	// fsync a power loss could lose the newer record after the commit made
+	// the old one unreachable (DD 2.7.1). Not needed under SyncAlways, where
+	// KeyDir points only at synced records.
+	SyncActive bool
 	// ScanChunkSize is the scanner's read size; <= 0 means the default.
 	ScanChunkSize int
 
@@ -84,7 +91,9 @@ type Result struct {
 //
 //  2. copy every live PUT, and every tombstone the window must keep, to
 //     the .tmp, adding hint entries (copyWindow; DD 2.5.2);
-//  3. Sync, Rename to .data, SyncDir; an empty output is committed too,
+//  3. fsync the active segment if job.SyncActive, so every newer record
+//     the copy relied on is durable; then Sync the output, Rename it to
+//     .data, SyncDir; an empty output is committed too,
 //     since its name records that it supersedes the window;
 //  4. write the .hint the same way (DD 2.5.4);
 //  5. register the output as sealed file M;
@@ -95,7 +104,10 @@ type Result struct {
 //
 // Failures (DD 2.5.7): before the commit, a canceled ctx or any error
 // removes the .tmp and changes nothing else; a failed Sync or SyncDir also
-// damages the Store. After the commit ctx is ignored, since the remaining
+// damages the Store. After the commit a failed Register or swap damages the
+// Store too, since the output is not served but supersedes the window on
+// disk; a failed remove of an input does not (recovery removes leftovers).
+// After the commit ctx is ignored, since the remaining
 // steps are short and the output already supersedes the inputs on disk.
 // The hint is optional: a failure that leaves the Store writable is kept
 // in Result.HintErr and the merge goes on without a hint.
@@ -118,6 +130,12 @@ func Run(ctx context.Context, job Job) (Result, error) {
 			err = fmt.Errorf("compactor: %w", err)
 		}
 	}
+	if err == nil && job.SyncActive {
+		// A failure damages the Store (DD 2.7.3); the merge is undone.
+		if err = job.Store.SyncActive(); err != nil {
+			err = fmt.Errorf("compactor: sync active segment: %w", err)
+		}
+	}
 	if err == nil {
 		err = out.Commit()
 	}
@@ -132,11 +150,15 @@ func Run(ctx context.Context, job Job) (Result, error) {
 		}
 		res.HintErr = err
 	}
+	// From here on the output supersedes the window on disk. If it cannot
+	// be served, or KeyDir not moved to it, memory and disk disagree, and a
+	// later merge could write an output the next recovery rejects; so the
+	// Store refuses writes until a reopen (DD 2.5.7).
 	if err = job.Store.Register(out.Name()); err != nil {
-		return res, fmt.Errorf("compactor: register %s: %w", out.Name(), err)
+		return res, job.Store.Damage(fmt.Errorf("compactor: register %s: %w", out.Name(), err))
 	}
 	if res.Swapped, res.SwappedFrom, err = swap(job, pending); err != nil {
-		return res, err
+		return res, job.Store.Damage(err)
 	}
 	runHook(job.AfterSwap)
 	if err = job.Store.Drop(job.Inputs); err != nil {

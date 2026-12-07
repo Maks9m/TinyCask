@@ -262,7 +262,9 @@ func TestAutoCompact_FailedMergeIsRetried(t *testing.T) {
 // touch the disk.
 func TestAutoCompact_FailedSyncMakesReadOnly(t *testing.T) {
 	e, fsys, h, ticker, logs, _ := autoCompactSetup(t, ratioAboveFixture, 1)
-	fsys.FailNth(simfs.OpSync, 1, nil) // a step does not roll: sync 1 is the output's
+	// A step does not roll: sync 1 is the active segment's before the
+	// commit (DD 2.5.3), sync 2 the output's.
+	fsys.FailNth(simfs.OpSync, 2, nil)
 	ticker.tick()
 	assert.False(t, fsys.Disarm(simfs.OpSync), "the fault fired")
 	assert.True(t, logs.has(msgAutoCompactFailed))
@@ -331,6 +333,40 @@ func TestOpen_RejectsBadAutoCompactOptions(t *testing.T) {
 			assert.Empty(t, snapshot(t, fsys, testDir), "nothing was created")
 		})
 	}
+}
+
+// TestOpen_AcceptsRatioOne (DD 2.8): CompactRatio may be exactly 1, the
+// top of [0, 1].
+func TestOpen_AcceptsRatioOne(t *testing.T) {
+	opts := testOptions(limits{})
+	opts.CompactRatio = 1
+	e := openTest(t, simfs.New(), opts)
+	assert.InDelta(t, 1.0, e.opts.CompactRatio, 0)
+}
+
+// TestAutoCompact_DueAtExactThresholds (DD 2.5, DD 2.8): the trigger holds
+// when the data files are exactly CompactMinBytes and the garbage ratio is
+// exactly CompactRatio, and not one byte below either.
+func TestAutoCompact_DueAtExactThresholds(t *testing.T) {
+	opts := testOptions(limits{})
+	opts.CompactMinBytes, opts.CompactRatio = 100, 0.5
+	e := openTest(t, simfs.New(), opts)
+	cases := []struct {
+		live, disk int64
+		due        bool
+	}{
+		{50, 100, true},  // both thresholds exactly
+		{49, 99, false},  // one byte below CompactMinBytes
+		{51, 100, false}, // garbage just below the ratio
+	}
+	for _, c := range cases {
+		e.liveBytes.Store(c.live)
+		e.diskBytes.Store(c.disk)
+		assert.Equal(t, c.due, e.compactDue(), "live %d, disk %d", c.live, c.disk)
+	}
+	// Put the counters back, so Close and the checks see the real files.
+	e.liveBytes.Store(0)
+	e.diskBytes.Store(0)
 }
 
 // TestAutoCompact_Defaults: zero fields get the DD 2.8 defaults, and the

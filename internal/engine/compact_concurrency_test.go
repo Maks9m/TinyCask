@@ -57,8 +57,8 @@ func TestCompact_WritesDuringCopyWin(t *testing.T) {
 	writesDuringMerge(t, func(o *Options, hook func()) { o.afterCopy = hook })
 }
 
-// TestCompact_WritesAfterSwapWin: writes made after the swap and before the
-// drop land in the new active segment as usual.
+// TestCompact_WritesAfterSwapWin (DD 2.5.5): writes made after the swap and
+// before the drop land in the new active segment as usual.
 func TestCompact_WritesAfterSwapWin(t *testing.T) {
 	writesDuringMerge(t, func(o *Options, hook func()) { o.afterSwap = hook })
 }
@@ -239,7 +239,7 @@ func TestCompact_CancelStopsMerge(t *testing.T) {
 	h.check(t, e)
 }
 
-// TestCompact_CloseStopsMerge (ARCHITECTURE §5.7 step 1): Close during a
+// TestCompact_CloseStopsMerge (DD 2.5.7, ARCHITECTURE §5.7 step 1): Close during a
 // merge cancels it; Compact returns ErrClosed, Close succeeds, the .tmp is
 // removed and the data is unchanged after reopen.
 func TestCompact_CloseStopsMerge(t *testing.T) {

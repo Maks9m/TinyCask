@@ -1,0 +1,160 @@
+# 2026/12/05 23:48:47.146691 [TestModel_EngineMatchesModel] [rapid] draw sync: 0
+# 2026/12/05 23:48:47.146708 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:48:47.146717 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:48:47.146725 [TestModel_EngineMatchesModel] [rapid] draw key limit: 1
+# 2026/12/05 23:48:47.146733 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 0
+# 2026/12/05 23:48:47.146743 [TestModel_EngineMatchesModel] [rapid] draw open fault op: "mkdir"
+# 2026/12/05 23:48:47.146755 [TestModel_EngineMatchesModel] [rapid] draw open fault call: 1
+# 2026/12/05 23:48:47.147002 [TestModel_EngineMatchesModel] [rapid] draw runs: 2
+# 2026/12/05 23:48:47.147009 [TestModel_EngineMatchesModel] [rapid] draw steps: 1
+# 2026/12/05 23:48:47.147018 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:48:47.147025 [TestModel_EngineMatchesModel] [rapid] draw key: 0
+# 2026/12/05 23:48:47.147031 [TestModel_EngineMatchesModel] [rapid] draw delete: false
+# 2026/12/05 23:48:47.147038 [TestModel_EngineMatchesModel] [rapid] draw value class: 0
+# 2026/12/05 23:48:47.147093 [TestModel_EngineMatchesModel] [rapid] draw restart: 0
+# 2026/12/05 23:48:47.147148 [TestModel_EngineMatchesModel] [rapid] draw sync: 0
+# 2026/12/05 23:48:47.147155 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:48:47.147162 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:48:47.147173 [TestModel_EngineMatchesModel] [rapid] draw key limit: 1
+# 2026/12/05 23:48:47.147180 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 1
+# 2026/12/05 23:48:47.147514 [TestModel_EngineMatchesModel] [rapid] draw steps: 5
+# 2026/12/05 23:48:47.147521 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:48:47.147526 [TestModel_EngineMatchesModel] [rapid] draw key: 0
+# 2026/12/05 23:48:47.147533 [TestModel_EngineMatchesModel] [rapid] draw delete: false
+# 2026/12/05 23:48:47.147539 [TestModel_EngineMatchesModel] [rapid] draw value class: 0
+# 2026/12/05 23:48:47.147595 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:48:47.147601 [TestModel_EngineMatchesModel] [rapid] draw key: 0
+# 2026/12/05 23:48:47.147608 [TestModel_EngineMatchesModel] [rapid] draw delete: false
+# 2026/12/05 23:48:47.147614 [TestModel_EngineMatchesModel] [rapid] draw value class: 0
+# 2026/12/05 23:48:47.147659 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:48:47.147666 [TestModel_EngineMatchesModel] [rapid] draw key: 0
+# 2026/12/05 23:48:47.147671 [TestModel_EngineMatchesModel] [rapid] draw delete: false
+# 2026/12/05 23:48:47.147677 [TestModel_EngineMatchesModel] [rapid] draw value class: 0
+# 2026/12/05 23:48:47.147722 [TestModel_EngineMatchesModel] [rapid] draw step: 0
+# 2026/12/05 23:48:47.147728 [TestModel_EngineMatchesModel] [rapid] draw key: 1
+# 2026/12/05 23:48:47.147733 [TestModel_EngineMatchesModel] [rapid] draw delete: true
+# 2026/12/05 23:48:47.147776 [TestModel_EngineMatchesModel] [rapid] draw step: 7
+# 2026/12/05 23:48:47.147934 [TestModel_EngineMatchesModel] [rapid] draw restart: 0
+# 2026/12/05 23:48:47.148003 [TestModel_EngineMatchesModel] [rapid] draw sync: 0
+# 2026/12/05 23:48:47.148020 [TestModel_EngineMatchesModel] [rapid] draw segment size: 256
+# 2026/12/05 23:48:47.148026 [TestModel_EngineMatchesModel] [rapid] draw value limit: 0
+# 2026/12/05 23:48:47.148033 [TestModel_EngineMatchesModel] [rapid] draw key limit: 0
+# 2026/12/05 23:48:47.148040 [TestModel_EngineMatchesModel] [rapid] draw faulty open: 1
+# 2026/12/05 23:48:47.148487 [TestModel_EngineMatchesModel] recovered state {} is none of the 4 allowed (power loss true, durable 0 of 3): want one of [{k0:} {k0:} {k0:} {k0:}]
+# 
+v0.4.8#10587795408952954238
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x6b74f03291620
+0x4
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x1
+0x0
+0x6b74f03291620
+0x7
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1

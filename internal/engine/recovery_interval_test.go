@@ -76,7 +76,8 @@ func requireMiddleWindowState(tb testing.TB, sim *simfs.SimFS, e *Engine) {
 	}, mustList(tb, sim, testDir))
 }
 
-// TestRecover_MiddleWindowTakesItsPlace (DD 2.1 Storage item 8, DD 2.4.3):
+// TestRecover_MiddleWindowTakesItsPlace (DD 2.1 Storage item 8, DD 2.4.2,
+// DD 2.4.3):
 // the output is replayed between seg 1 and seg 4, by its interval, not
 // after seg 4 by its ID; the new active segment is one above the output's
 // ID (DD 2.4.7); files outside the window are untouched.
@@ -210,7 +211,8 @@ func TestRecover_IntervalRules(t *testing.T) {
 	}
 }
 
-// TestRecover_TornTailByReplayPosition (DD 2.4.4): "last" means last in
+// TestRecover_TornTailByReplayPosition (DD 2.4.4, DD 2.1 Storage item 8):
+// "last" means last in
 // replay order. A torn tail in seg 4 is cut although the output's ID 9 is
 // higher; a torn tail in seg 1, which an output follows, fails Open.
 func TestRecover_TornTailByReplayPosition(t *testing.T) {

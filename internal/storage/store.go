@@ -305,6 +305,17 @@ func (s *Store) ExhaustIDs() error {
 	return fmt.Errorf("%w: %w", ErrStoreDamaged, ErrIDsExhausted)
 }
 
+// Damage makes the Store refuse writes because of err, a failure found
+// outside the Store that leaves the files in memory and on disk
+// disagreeing: a merge that fails after its output is committed, so the
+// output supersedes its window on disk but not in the set (DD 2.5.7). Only
+// a reopen, whose recovery applies the disk's rules, brings them back in
+// step. It returns err wrapped with ErrStoreDamaged.
+func (s *Store) Damage(err error) error {
+	s.damaged.Store(true)
+	return fmt.Errorf("%w: %w", ErrStoreDamaged, err)
+}
+
 // Writable reports whether the Store still accepts writes, i.e. it is not
 // damaged. It is the only read-only state in TinyCask: the engine has no flag
 // of its own (ARCHITECTURE §6). Close does not change it.

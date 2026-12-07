@@ -375,7 +375,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -run '^$' -fuzz FuzzParseRequest -fuzztime 30s ./internal/server/ && ./scripts/smoke.sh`
 
 ## G8 — Proof: model and properties, coverage, fuzz hardening (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `test/model-and-properties`
 - **Goal:** Evidence that the DD's guarantees hold for any input the generators produce, plus the coverage and fault-point targets. Replaces T4.1 and T4.4.
 - **Read first:** DD 2.7.1, 3.3, 3.4 (properties 1, 4, 8), 3.5, 3.6; ARCHITECTURE §13.

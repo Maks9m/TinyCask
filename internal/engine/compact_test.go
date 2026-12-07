@@ -175,6 +175,10 @@ func TestCompact_StepOrder(t *testing.T) {
 	syncTmp := at("sync " + tmpName)
 	rename := at("rename " + tmpName + " " + dataName)
 	assert.Less(t, syncTmp, rename, "fsync before rename")
+	// The roll made m+1 the active segment; writes during the merge land
+	// there, and the copy may have dropped records they replace.
+	assert.Less(t, at("sync "+storage.SegmentName(m+1)), rename,
+		"the active segment is synced before the commit (DD 2.5.3)")
 	for _, op := range ops[:rename] {
 		assert.False(t, strings.HasPrefix(op, "remove "), "nothing is removed before the rename: %q", op)
 	}
@@ -198,9 +202,10 @@ func TestCompact_StepOrder(t *testing.T) {
 // directory makes the engine read-only; any other failure leaves it
 // writable with no .tmp left. Either way every key still reads back, and
 // after reopen the state is unchanged. Call numbers count from Compact:
-// the roll does sync 1, create 1 and syncdir 1; the output sync 2, close
-// 1, rename 1, syncdir 2; the hint create 3, sync 3, close 2, rename 2,
-// syncdir 3; the register sync 4; the drop syncdir 4.
+// the roll does sync 1, create 1 and syncdir 1; the active segment's sync
+// before the commit is sync 2 (DD 2.5.3); the output sync 3, close 1,
+// rename 1, syncdir 2; the hint create 3, sync 4, close 2, rename 2,
+// syncdir 3; the register sync 5; the drop syncdir 4.
 func TestFault_Compact(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -212,12 +217,13 @@ func TestFault_Compact(t *testing.T) {
 		{"roll sync", simfs.OpSync, 1, ErrReadOnly, true},
 		{"create tmp", simfs.OpCreate, 2, ErrCorrupt, false},
 		{"write tmp", simfs.OpWrite, 3, ErrCorrupt, false},
-		{"sync tmp", simfs.OpSync, 2, ErrReadOnly, true},
+		{"sync active segment", simfs.OpSync, 2, ErrReadOnly, true},
+		{"sync tmp", simfs.OpSync, 3, ErrReadOnly, true},
 		{"close tmp", simfs.OpClose, 1, ErrCorrupt, false},
 		{"rename", simfs.OpRename, 1, ErrCorrupt, false},
 		{"syncdir after rename", simfs.OpSyncDir, 2, ErrReadOnly, true},
-		// sync 3 and syncdir 3 are the hint's: TestFault_CompactHint.
-		{"register sync", simfs.OpSync, 4, ErrReadOnly, true},
+		// sync 4 and syncdir 3 are the hint's: TestFault_CompactHint.
+		{"register sync", simfs.OpSync, 5, ErrReadOnly, true},
 		{"remove input", simfs.OpRemove, 1, ErrCorrupt, false},
 		{"syncdir after drop", simfs.OpSyncDir, 4, ErrReadOnly, true},
 	}
@@ -292,6 +298,43 @@ func TestFault_CompactReadsAndShortWrites(t *testing.T) {
 
 			e = reopen(t, fsys, fsys, testDir, opts)
 			h.check(t, e)
+		})
+	}
+}
+
+// TestFault_RegisterAfterCommitMakesReadOnly (DD 2.5.7, DD 2.4.2; found by
+// DD 3.4 property 1): a merge whose output is committed but cannot be
+// registered leaves an output that supersedes its window on disk while the
+// window is still served. A later step could then write an output nested in
+// it with a higher ID, which recovery rejects. So the engine turns
+// read-only, and a reopen recovers the model, for a full merge and a step.
+func TestFault_RegisterAfterCommitMakesReadOnly(t *testing.T) {
+	for _, step := range []bool{false, true} {
+		t.Run(fmt.Sprintf("step=%v", step), func(t *testing.T) {
+			fsys := simfs.New()
+			opts := testOptions(limits{})
+			h := buildCompactable(t, fsys, opts)
+			e, err := Open(fsys, testDir, opts)
+			require.NoError(t, err)
+
+			fsys.FailNth(simfs.OpOpen, 1, nil) // the only Open of a merge is Register's
+			var ran bool
+			if step {
+				ran, err = e.CompactStep(context.Background())
+				require.True(t, ran, "buildCompactable leaves a window for a step")
+			} else {
+				err = e.Compact(context.Background())
+			}
+			assert.False(t, fsys.Disarm(simfs.OpOpen), "the fault fired")
+			requireTranslatedIO(t, err, simfs.ErrInjected)
+			requireOnlyEngineError(t, err, ErrReadOnly)
+			assert.True(t, e.Stats().ReadOnly)
+			_, err = e.CompactStep(context.Background())
+			requireOnlyEngineError(t, err, ErrReadOnly)
+			h.check(t, e)
+			require.NoError(t, e.Close(), "a damaged store is not fsynced again (DD 2.7.3), only closed")
+
+			h.check(t, reopen(t, fsys, fsys, testDir, opts))
 		})
 	}
 }

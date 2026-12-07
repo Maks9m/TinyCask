@@ -224,6 +224,8 @@ func trustRuleCases() []struct {
 		{"type 3", setEntryType(goldenEntry3, 4, 3), hintEntryType},
 		{"tombstone with a value", setEntry32(goldenEntry2, entValueSize, 4, 1), hintTombValue},
 		{"key longer than the file", setEntry32(goldenEntry1, entKeySize, 2, 0xFFFFFFFF), hintShortEntry},
+		// One byte past the entries: caught by length before any CRC.
+		{"key one byte past the entries", setEntry32(goldenEntry3, entKeySize, 4, 5), hintShortEntry},
 		{"first record not at offset 0", setEntry64(goldenEntry1, entValueOffset, 2, 24), hintTiling},
 		{"gap between records", setEntry64(goldenEntry2, entValueOffset, 4, 54), hintTiling},
 		{"overlapping records", setEntry64(goldenEntry3, entValueOffset, 4, 77), hintTiling},
@@ -324,6 +326,51 @@ func TestHint_ReadErrorIsBadHint(t *testing.T) {
 		requireHintRule(t, err, hintReadFailed)
 		require.ErrorIs(t, err, errHintRead)
 	}
+}
+
+// spotFailingReaderAt fails only the reads that cover byte failAt.
+type spotFailingReaderAt struct {
+	data   []byte
+	failAt int64
+}
+
+func (r spotFailingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off <= r.failAt && r.failAt < off+int64(len(p)) {
+		return 0, errHintRead
+	}
+	return copy(p, r.data[off:]), nil
+}
+
+// TestHint_EntryKeyReadErrorIsBadHint (ARCHITECTURE §3.2): with the smallest
+// chunk an entry's fixed part and its key are read apart; a failed read of
+// the key rejects the hint, keeping the cause.
+func TestHint_EntryKeyReadErrorIsBadHint(t *testing.T) {
+	t.Parallel()
+	golden := readGolden(t, "hint_v2.hex")
+	r := spotFailingReaderAt{data: golden, failAt: goldenEntry1 + HintEntryHeaderSize}
+	err := readHint(r, int64(len(golden)), goldenHintData(), goldenHintDataSize, 1,
+		func(HintEntry) error { return nil })
+	requireHintRule(t, err, hintReadFailed)
+	require.ErrorIs(t, err, errHintRead)
+}
+
+// TestHintWriter_RejectsInvalidEntries (DD 2.2.2): Add refuses an entry the
+// format cannot hold or a reader would reject, and adds nothing for it.
+// Keys over 4 GiB and 2^32 entries need too much memory to test.
+func TestHintWriter_RejectsInvalidEntries(t *testing.T) {
+	t.Parallel()
+	for name, e := range map[string]HintEntry{
+		"unknown type":         {Key: []byte("k"), Type: 3},
+		"tombstone with value": {Key: []byte("k"), Type: TypeDelete, ValueSize: 1},
+		"empty key":            {Type: TypePut, ValueSize: 1},
+	} {
+		w := &HintWriter{}
+		require.ErrorIs(t, w.Add(e), ErrInvalidRecord, name)
+		empty := (&HintWriter{}).Finish(goldenHintData(), 0)
+		assert.Equal(t, empty, w.Finish(goldenHintData(), 0), "%s: nothing was added", name)
+	}
+	w := &HintWriter{}
+	require.NoError(t, w.Add(HintEntry{Key: []byte("k"), Type: TypeDelete}), "a tombstone has no value")
 }
 
 // TestHint_CallbackErrorPassesThrough: fn's own error is not a bad hint.

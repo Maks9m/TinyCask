@@ -52,7 +52,7 @@ func TestCounters_MatchDiskAfterRandomHistory(t *testing.T) {
 	}
 }
 
-// TestCounters_WriteDuringCompaction (DD 2.5.5): a Put or Delete between
+// TestCounters_WriteDuringCompaction (DD 2.5.5, DD 2.5.8): a Put or Delete between
 // the copy and the swap, and one between the swap and the end of the merge,
 // leave the counters equal to a recount from disk once the merge ends.
 func TestCounters_WriteDuringCompaction(t *testing.T) {

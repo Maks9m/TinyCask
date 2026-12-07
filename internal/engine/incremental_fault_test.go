@@ -17,9 +17,41 @@ import (
 // full merge's fault points are in TestFault_Compact; a step differs by
 // having no roll, a window output above the active segment, and counters
 // moved by transferCountersLocked. Call numbers count from CompactStep on
-// garbageInMiddle's files: tmp create 1; output sync 1, close 1, rename 1,
-// syncdir 1; hint create 2, sync 2, syncdir 2; register sync 3; drop
-// remove 1 and syncdir 3.
+// garbageInMiddle's files: tmp create 1; active segment sync 1 (DD 2.5.3);
+// output sync 2, close 1, rename 1, syncdir 1; hint create 2, sync 3,
+// syncdir 2; register sync 4; drop remove 1 and syncdir 3.
+
+// TestCrash_StepSyncsNewerRecordsBeforeCommit (DD 2.5.3, DD 2.7.1; found by
+// DD 3.4 property 1): a step drops an old PUT whose key KeyDir points at a
+// newer record, and an old PUT of a key deleted since. Those newer records
+// may lie unsynced in the active segment, which a step does not roll, so
+// the merge fsyncs the active segment before its commit. Otherwise a power
+// loss after the step loses the newer records while the commit has already
+// made the old ones unreachable: a state that never existed. A full merge
+// sets the same flag, for writes that land during its copy.
+func TestCrash_StepSyncsNewerRecordsBeforeCommit(t *testing.T) {
+	fsys := simfs.New()
+	opts := testOptions(limits{}) // SyncInterval with a silent ticker: no interval fsync
+	e, err := Open(fsys, testDir, opts)
+	require.NoError(t, err)
+	require.NoError(t, e.Put([]byte("k"), []byte("old")))
+	require.NoError(t, e.Put([]byte("d"), []byte("doomed")))
+	forceRoll(t, e) // the old records are sealed, so synced
+	require.NoError(t, e.Put([]byte("k"), []byte("new")))
+	require.NoError(t, e.Delete([]byte("d")))
+
+	ran, err := e.CompactStep(context.Background())
+	require.NoError(t, err)
+	require.True(t, ran, "the sealed file is all garbage, so it is a window")
+	fsys.Crash()
+	require.Error(t, e.Close())
+	fsys.Restart(simfs.LoseUnsynced)
+
+	e = reopen(t, fsys, fsys, testDir, opts)
+	assertValue(t, e, "k", "new")
+	_, err = e.Get([]byte("d"))
+	assert.ErrorIs(t, err, ErrKeyNotFound)
+}
 
 func noTmp(t *testing.T, sim *simfs.SimFS) {
 	t.Helper()
@@ -107,7 +139,8 @@ func TestFault_IncrementalNoSpace(t *testing.T) {
 
 // TestFault_IncrementalFailures (DD 2.5.7, DD 2.7.3): a failed write of the
 // copy leaves the files untouched and the engine writable; a failed fsync of
-// the output, of the directory after the rename, of the registered output,
+// the active segment before the commit, of the output, of the directory
+// after the rename, of the registered output,
 // or of the directory after the drop makes the engine read-only; a failed
 // remove of an input after the swap leaves it writable. In every case the
 // counters equal a recount of the files the Store serves (including after a
@@ -123,9 +156,12 @@ func TestFault_IncrementalFailures(t *testing.T) {
 	}{
 		{"write copy", simfs.OpWrite, 1, ErrCorrupt, false, true},
 		{"create tmp", simfs.OpCreate, 1, ErrCorrupt, false, true},
-		{"sync output", simfs.OpSync, 1, ErrReadOnly, true, false},
+		// A step does not roll: sync 1 is the active segment's before the
+		// commit (DD 2.5.3), 2 the output's, 3 the hint's, 4 Register's.
+		{"sync active segment", simfs.OpSync, 1, ErrReadOnly, true, true},
+		{"sync output", simfs.OpSync, 2, ErrReadOnly, true, false},
 		{"syncdir after rename", simfs.OpSyncDir, 1, ErrReadOnly, true, false},
-		{"register sync", simfs.OpSync, 3, ErrReadOnly, true, false},
+		{"register sync", simfs.OpSync, 4, ErrReadOnly, true, false},
 		{"remove input", simfs.OpRemove, 1, ErrCorrupt, false, false},
 		{"syncdir after drop", simfs.OpSyncDir, 3, ErrReadOnly, true, false},
 	}
