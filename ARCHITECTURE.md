@@ -198,14 +198,14 @@ Delete is a commit-path request (§5.1) with a tombstone frame. Its precondition
    - parse names (malformed → `ErrCorrupt` wrapping `storage.ErrBadFileName`);
    - a data file is **superseded** if a `compact_` file with a higher ID has an interval that contains its interval (for equal intervals the higher ID wins). Containment is transitive, so it does not matter whether the superseding output itself survives;
    - mark for removal every `*.tmp`, every superseded data file, and every hint whose data file does not survive (superseded or missing);
-   - sort the surviving data files by interval. If two of them overlap, fail with `ErrCorrupt`: merges never produce a partial overlap. Nothing on disk has changed yet;
+   - sort the surviving data files by interval. If two of them overlap, or two share an ID (KeyDir could not tell them apart), fail with `ErrCorrupt`: merges never produce either. Nothing on disk has changed yet;
    - the result is the replay list, each output paired with its hint, if it has one.
 3. For each file in the replay list:
    - an output with a hint: `storage.ReadHint`; on success feed every entry (PUT or tombstone) to `applyLocked` and skip the scan. On `ErrBadHint`, log a warning, mark the hint for removal and scan instead. (The `ignoreHints` test option forces the scan.) Every surviving output uses its own hint.
    - Otherwise scan from offset 0 with `storage.Scanner` (no limits, §3.1): PUT → `applyLocked(entry)`, tombstone → `applyLocked(tombstone)`.
    - On an early stop: `storage.ClassifyStop(f, stopOffset, size)` returns `TornTail` or `Damaged`. It is a pure function over the file's bytes: it searches every offset after the stop for a whole valid record, reading in bounded chunks. `TornTail` is accepted only for the last file in replay order and only if it is a `seg_` file (DD 2.4.4); it is recorded as a pending cut. Anything else fails `Open` with `ErrCorrupt` naming the file and offset.
 4. `applyLocked` rebuilds `liveBytes` and the file counters (§4) as it goes; a file's `Size` is its size after the pending cut, if any.
-5. Apply (DD 2.4.5): remove the marked files; truncate the pending cut and `Sync` it; `Store.Register(name)` for every replayed file (open, `Sync`, mark sealed: §6); `SyncDir`.
+5. Apply (DD 2.4.5): remove the marked files and `SyncDir` (only if any were removed); truncate the pending cut and `Sync` it; `Store.Register(name)` for every replayed file (open, `Sync`, mark sealed: §6). Registering changes no directory entry; the next `SyncDir` is step 6's.
 6. `Store.CreateActive(nextID)`, where `nextID` is one above every number in any file name (an `ID`, `Lo` or `Hi`, `*.tmp` included, so a reserved ID is never reused), or 1; `SyncDir`; set `diskBytes`. The engine's ID counter continues from `nextID + 1`.
 7. Start the background goroutines (fsync ticker, compaction trigger).
 
@@ -218,10 +218,10 @@ Two modes share every step (DD 2.5): a **full merge** (`Compact`, the `COMPACT` 
 Engine side (`engine/compact.go`, `engine/window.go`):
 
 1. Under the writer lock:
-   - full merge: roll the active segment (§5.6); the window is every sealed file, `Store.SealedFiles()` in replay order;
-   - step: no roll. `selectWindow` (DD 2.5.8, below) picks the window from the sealed files' counters; if no window is admissible, `CompactStep` returns `false` and changes nothing;
+   - full merge: reserve `M` from the engine's ID counter (the one rolls use), then roll the active segment (§5.6), so the new active segment's ID is above `M` (DD 2.5.1); the window is every sealed file, `Store.SealedFiles()` in replay order;
+   - step: no roll. `selectWindow` (DD 2.5.8, below) picks the window from the sealed files' counters; if no window is admissible, `CompactStep` returns `false` and changes nothing (no ID is used); otherwise reserve `M` from the same counter;
    - compute the clean-predecessors flag from the counters of the files before the window (a full merge always has it);
-   - reserve `M` from the engine's ID counter, the one rolls use. The output is `compact_<Lo>_<Hi>_<M>`, where `[Lo, Hi]` is the union of the window's intervals.
+   - the output is `compact_<Lo>_<Hi>_<M>`, where `[Lo, Hi]` is the union of the window's intervals.
 
 Compactor side (`compactor.Run`), no writer lock held:
 
@@ -260,9 +260,10 @@ If no next ID exists (`uint32` exhausted), `Roll` returns `storage.ErrIDsExhaust
 
 ### 5.7 Close
 
-1. Cancel the background context and wait for the goroutines. An in-flight compaction aborts and removes its `.tmp`.
-2. Drain the commit queue: queued requests get `ErrClosed`.
-3. Under the writer lock: `Sync` the active segment, close all files, release `LOCK`.
+1. Cancel the background context and wait for its goroutines (fsync ticker, compaction trigger).
+2. Under the writer lock: cancel a running compaction and mark the engine closed. There is no separate drain: a commit leader checks the closed flag under the same lock, so every request still queued gets `ErrClosed` from its leader.
+3. Without the writer lock, wait for the cancelled compaction to finish (it takes the lock to clean up and removes its `.tmp`).
+4. Under the writer lock: `Sync` the active segment, close all files, release `LOCK`.
 
 Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `Close` returns its value or `ErrClosed`: `Store.ReadAt` is safe concurrently with `Store.Close`.
 
@@ -282,10 +283,10 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 - **Sealed ⇒ synced:** `Store` has one sealing operation, "`Sync`, then mark sealed", used by `Roll` and `Register`. No other code sets the flag.
 - **Store order:** the Store keys files by ID but lists sealed files in replay order, by interval (`Store.SealedFiles`). A new active segment must have the highest ID in the set; a sealed file (a recovered file or a compaction output) may have any free ID, including one above the active segment's (DD 2.1, Storage item 8).
 - **ID counter:** the engine holds the next free ID under the writer lock. Rolls and compaction reservations both take from it, so no ID is handed out twice.
-- **File counters** (§4) are a map guarded by the writer lock: they change in the commit leader and at the end of a compaction (both under the lock) and during replay (before the engine is shared). DD 2.6 calls them atomic counters; the writer lock gives the same guarantee and keeps the three numbers of a file consistent with each other. Between the swap (step 6) and the end of the compaction (step 7) a commit may already subtract from the output's `Live`; the sum is right once step 7 adds the swapped bytes. Window selection reads the counters under the writer lock, and no swap is pending then, because only one compaction runs at a time.
+- **File counters** (§4) are a map guarded by the writer lock: they change in the commit leader and at the end of a compaction (both under the lock) and during replay (before the engine is shared). They are plain fields, not atomics (DD 2.6): the writer lock keeps the three numbers of a file consistent with each other. Between the swap (step 6) and the end of the compaction (step 7) a commit may already subtract from the output's `Live`; the sum is right once step 7 adds the swapped bytes. Window selection reads the counters under the writer lock, and no swap is pending then, because only one compaction runs at a time.
 - The interval fsync grabs the active file under the writer lock, releases it, then calls `Sync` outside the lock so writers are not stalled.
 - Files are closed only after they are removed from the Store under its write lock, which guarantees no read is in flight on them.
-- **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCopy`, `afterSwap`), so the engine's public API exposes none. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
+- **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCompactCheck`, `afterCopy`, `afterSwap`), so the engine's public API exposes none. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
 - Goroutines: accept loop, one per connection, fsync ticker (`sync=interval` only), compaction ticker, a running compaction. Every one is tied to a `context.Context` and a `sync.WaitGroup`; `Close`/shutdown waits for all of them. No goroutine outlives its owner.
 - Shared flags (`closed`, compaction-running) and counters are `sync/atomic`.
 
@@ -310,7 +311,7 @@ Appends are one unbuffered `Write` per record, so an acknowledged write always s
 ## 8. Error handling
 
 - Engine sentinels: `ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning` (DD 2.3.3.4). The one exception: a `Compact` stopped by the caller's context returns that context's error, wrapped; one stopped by `Close` returns `ErrClosed` (`engine/compact.go`, `compactError`).
-- Lower-layer sentinels: `vfs.ErrNoSpace`, `vfs.ErrLocked`, `storage.ErrCorrupt`, `storage.ErrBadFileName`, `storage.ErrBadHint`, `storage.ErrFileNotFound`, `storage.ErrStoreDamaged`, `storage.ErrIDsExhausted`, `storage.ErrConcurrentWrite`, `storage.ErrStoreClosed`.
+- Lower-layer sentinels: `vfs.ErrNoSpace`, `vfs.ErrLocked`, `storage.ErrCorrupt`, `storage.ErrInvalidRecord`, `storage.ErrBadFileName`, `storage.ErrBadHint`, `storage.ErrFileNotFound`, `storage.ErrStoreDamaged`, `storage.ErrNoActiveSegment`, `storage.ErrSegmentOrder`, `storage.ErrIDsExhausted`, `storage.ErrConcurrentWrite`, `storage.ErrStoreClosed`. Those without a row of their own below fall into the last row (`ErrCorrupt`).
 - **Translation at the boundary** (`engine/errors.go`) happens in two stages:
   1. If the store refuses writes after the call, the error is `ErrReadOnly` wrapping the cause, whatever the cause was (DD 2.3.3.3). This check is structural, so no table order can make "no space" win.
   2. Otherwise one table maps the cause:
@@ -358,7 +359,7 @@ Errors are `-ERR <code> <detail>`:
 | anything else | `internal` (details go to the log, not the client) |
 
 - **Parsing:** a request is either a RESP2 array of bulk strings or one inline line split on runs of spaces and tabs (no quotes). Command names are case-insensitive.
-- **Parser limits:** inline line ≤ 64 KiB; ≤ 8 array elements; bulk length ≤ max value size. Limits are checked before allocating. A framing violation gets `-ERR protocol ...` and only that connection is closed.
+- **Parser limits:** inline line ≤ 64 KiB; ≤ 8 arguments, in an array or an inline line; an argument (a bulk string or an inline word) ≤ the larger of the key and value limits, so the parser never refuses what the write policy allows (the binary sets it from its flags; 1 MiB by default). Limits are checked before allocating. A framing violation gets `-ERR protocol ...` and only that connection is closed.
 - **Pipelining:** replies are buffered and flushed when the read buffer is empty.
 
 **Server behaviour:**
@@ -441,9 +442,10 @@ One conformance suite (`vfstest`) runs against both implementations.
 | `-max-key-size` / `-max-value-size` | `1KiB` / `1MiB` | write policy for `PUT` (DD 2.8.2) |
 | `-compact-ratio` | `0.5` | garbage ratio that triggers steps, and the share of its size a step's window must free (DD 2.5.8) |
 | `-compact-min-bytes` | `16MiB` | no automatic step below this size |
-| `-compact-max-bytes` | `256MiB` | budget of a step's window; a window of one file may exceed it (DD 2.5.8) |
+| *(none)* | `256MiB` | `CompactMaxBytes`, the budget of a step's window; a window of one file may exceed it (DD 2.5.8). An engine option only: the binary has no flag for it and always uses the default |
 | `-compact-interval` | `10s` | how often the trigger is evaluated (`0` disables) |
 | `-max-conns` | `1024` | connection limit |
+| `-version` | | print the version and exit |
 
 Invalid or contradictory values produce a usage error before the data directory is touched. Tests shrink the size options (for example 4 KiB segments) to exercise rolls and merges quickly.
 
@@ -458,7 +460,7 @@ The test plan and the properties are in DD 3; the rule-to-test table is DD 3.6.
 | Integration | `internal/engine` | engine + storage + compactor on `SimFS` and on `OSFS` |
 | Fault injection | `internal/engine`, `internal/storage` | DD 3.3 scenarios 1–6 through the single `SimFS` injector; every fault point is reached |
 | Hook tests | `internal/engine`, `internal/compactor` | one deterministic interleaving per hook (§6) |
-| Property-based | `internal/engine`, `internal/storage`, `internal/index` | DD 3.4 properties 1–10 with `pgregory.net/rapid`; failing cases saved under `testdata/rapid/` and replayed |
+| Property-based | `internal/engine`, `internal/storage` | DD 3.4 properties 1–10 with `pgregory.net/rapid`; failing cases saved under `testdata/rapid/` and replayed |
 | Fuzz | `storage` (`FuzzDecodeRecord`, `FuzzScanLog`, `FuzzDecodeHint`), `server` (`FuzzParseRequest`) | never panic, never over-allocate; corpus in `testdata/fuzz/` |
 | Mutation | core packages | Gremlins v0.6.0 via `make mutate` (`MUTATE_WORKERS` defaults to 1 locally; CI passes 4); survivors classified in `MUTATION.md` |
 | Benchmarks | `internal/engine`, `scripts/bench.sh` | report-only, in `BENCHMARKS.md`, including group commit on/off and startup with/without hints |
@@ -477,6 +479,7 @@ Subtle values that an expectation depends on are written at the call site.
 3. No removed byte range contained a whole valid record (directory snapshots before and after `Open`).
 4. Every data file's synced size equals its size (the test passes its `*simfs.SimFS`; no type assertion).
 5. `Stats().ReadOnly` equals `!Store.Writable()`.
+6. The file counters equal a recount from disk (`checkCounters`, DD 2.5).
 
 The checker decodes with its own limit-free reader, independent of the production scanner's options.
 

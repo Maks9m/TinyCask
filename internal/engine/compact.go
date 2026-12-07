@@ -9,8 +9,8 @@ import (
 	"github.com/Maks9m/TinyCask/internal/compactor"
 )
 
-// Compact merges every sealed data file into one compact_<M>.data that
-// holds only the live records, then deletes the inputs (DD 2.5,
+// Compact merges every sealed data file into one compact_<Lo>_<Hi>_<M>.data
+// that holds only the live records, then deletes the inputs (DD 2.5,
 // ARCHITECTURE §5.5). It blocks until the merge ends. Put, Delete and Get
 // keep working during it; a write made during the merge wins over the copy.
 //

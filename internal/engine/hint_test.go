@@ -215,7 +215,7 @@ func flipHintByte(at func(b []byte) int) hintEdit {
 }
 
 // hintTrustRules has one row per trust rule of DD 2.4.6 that a hint's
-// bytes can break. The remaining rule, "compact_<M>.data survives
+// bytes can break. The remaining rule, "compact_<Lo>_<Hi>_<M>.data survives
 // planning", is TestHint_RecoveryRemovesUntrustedHintFiles.
 func hintTrustRules() []struct {
 	name string

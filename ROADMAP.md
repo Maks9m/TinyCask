@@ -399,7 +399,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'TestModel|TestProp' ./internal/engine/ -args -iterations 2000 && make cover && make mutate && go test -race -count=20 ./...`
 
 ## G9 — Benchmarks, report, documentation and release (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `chore/benchmarks-and-release`
 - **Goal:** Numbers for DD 4.1 including both extensions, a README, docs that match the code, and a tagged release. Replaces T4.2, T4.3 and T4.5.
 - **Read first:** DD 4.1, 4.3, 4.4; ARCHITECTURE §13, §14.

@@ -74,10 +74,10 @@ type Result struct {
 	// engine moves from that file to the output (DD 2.5.5, ARCHITECTURE §5.5
 	// step 7). Only swaps that applied count.
 	SwappedFrom map[uint32]int64
-	// Committed is true once compact_<M>.data exists and is durable: from
+	// Committed is true once compact_<Lo>_<Hi>_<M>.data exists and is durable: from
 	// then on it supersedes every input on disk (DD 2.4.2).
 	Committed bool
-	// HintErr is why the merge finished without compact_<M>.hint, or nil
+	// HintErr is why the merge finished without compact_<Lo>_<Hi>_<M>.hint, or nil
 	// if the hint was written. Only a failure that left the Store writable
 	// lands here; a failed fsync fails the merge instead (DD 2.5.4).
 	HintErr error
