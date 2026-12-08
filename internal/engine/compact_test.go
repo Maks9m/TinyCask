@@ -62,7 +62,7 @@ func requireCompactedLayout(tb testing.TB, fsys vfs.FS, m uint32, newer ...uint3
 }
 
 // TestCompact_MergesEverySealedFile (DD 2.5.1-2.5.6): after a merge the
-// directory holds compact_<M>.data and the new active segment M+1, disk use
+// directory holds compact_1_<M-1>_<M>.data and the new active segment M+1, disk use
 // drops to the live bytes, every key reads back and deleted keys stay
 // deleted, before and after reopen.
 func TestCompact_MergesEverySealedFile(t *testing.T) {

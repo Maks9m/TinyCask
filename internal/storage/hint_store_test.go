@@ -68,7 +68,7 @@ func TestStore_HintWriteOrder(t *testing.T) {
 }
 
 // TestStore_HintRefusedBeforeCommit: a hint never exists for an output
-// that is not yet compact_<M>.data.
+// that is not yet compact_<Lo>_<Hi>_<M>.data.
 func TestStore_HintRefusedBeforeCommit(t *testing.T) {
 	s, fsys, dir := newCompactStore(t)
 	out, err := s.CreateCompactOutput(testOutput())
