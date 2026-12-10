@@ -2,7 +2,13 @@
 
 One developer, part-time. Implementation is done by Claude Opus 5.5 (high effort) in Claude Code, **one ticket group per session**. The hours below are *your* time (prompting, reviewing the diff, running the verification), not model time.
 
-Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, decisions in `MIDTERM_PLAN.md`). The requirements are `docs/design-doc.md` **v1.2**; the implementation plan is `ARCHITECTURE.md`. Weeks 1–2 are done and kept below as history.
+Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, decisions in `MIDTERM_PLAN.md`). The requirements are `docs/design-doc.md` (v1.3; G10 makes it v1.4); the implementation plan is `ARCHITECTURE.md`. Weeks 1–2 are done and kept below as history.
+
+**Extended on 2026-12-11 after the early-final review** (`EARLY_FINAL_FEEDBACK.md`, graded commit `96adeb5`, before G8 and G9). Re-checked on `main` at `bdb2ff7` by running the report's tests (Appendix C) and replaying its sabotage diffs (Appendix B):
+- **Already fixed by G8:** bug 6 (a merge dropped a durable value before its replacement was synced). Properties 1, 4 and 8, the benchmarks, the README and the 3.6 table are done too.
+- **Still open:** bug 4 (H4: no `-compact-max-bytes` / idle-timeout flag), bug 5 (H5, H5b: a failed system call is reported as `ErrCorrupt`), sabotages 37, 39, 41 and 45 not caught, 28 caught by a property only in some runs, 21 and 48 only by properties, 40 only as a hang. Core LOC is 2,940 by the DD 4.4 command and about 2,866 by the Professor's count (requirement ≥ 3,000).
+- **Decisions (user, 2026-12-11):** add both missing flags and restore "every parameter has a flag" (DD 2.8); add an 11th engine error `ErrIO` with its own server reply (DD 2.3.3.4); reach ≥ 3,000 core lines with a fourth scope extension, **hint files for sealed segments** (DD v1.4, never padding); the Redis byte-for-byte comparison test skips when `redis-server` is missing and CI installs Redis 8.12 so it always runs there.
+- The old G10 (self-review) is now **G14**. The final grading reruns the whole process with fresh sabotages, so G14 is not optional.
 
 ## How to use this file
 
@@ -37,9 +43,13 @@ Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, deci
 | G7 | RESP server and binary | T3.4, T3.5, T3.6 | 3.5 | `redis-cli` and `redis-benchmark` work |
 | G8 | Proof: model and properties, coverage, fuzz | T4.1, T4.4 | 3 | Property 1 with both crash kinds passes 2,000 iterations |
 | G9 | Benchmarks, report, release | T4.2, T4.3, T4.5 | 3 | `BENCHMARKS.md`, README, tag `v0.1.0` |
-| G10 | Pre-final self-review | midterm priority 5 | 2.5 | Own sabotage round and mutation survivors reviewed |
+| G10 | DD v1.4, bugs 4 and 5 | early-final bugs 4, 5, cluster H, "Decisions to write down" | 3 | Flags accepted; a disk error never says "corrupt data" |
+| G11 | Hint files for sealed segments (fourth extension) | early-final core-size finding | 4 | `Open` scans only the active segment; core ≥ 3,000 by both counts |
+| G12 | Deterministic tests for missed sabotages and negative scenarios | early-final §9, §12, §13, §14 | 3.5 | Sabotages 21, 28, 37, 39, 40, 41, 45, 48 each caught every run |
+| G13 | Reference and end-to-end tests, test quality | early-final §7, §9, §10, §11, §16 | 3.5 | Redis comparison in CI; the binary is built and run by a test |
+| G14 | Pre-final self-review (was G10) | midterm priority 5, early-final §17 | 3 | Own sabotage round, matrix, mutation survivors and combinations reviewed |
 
-Total: about 35 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G6b → G8 → G9 → G10. G4 can run any time after G3, and G7 any time after G5.
+Total: about 52 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G6b → G8 → G9 → G10 → G11 → G12 → G13 → G14. G4 can run any time after G3, and G7 any time after G5. G12 and G13 may swap.
 
 **Before G1 (5 minutes, by hand):**
 - `brew install cloc`;
@@ -424,23 +434,112 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
     - `make check` and `./scripts/smoke.sh` pass on a clean clone; then you tag `v0.1.0`.
 - **Verification Command:** `make check && make bench && ./scripts/bench.sh && test -s BENCHMARKS.md && ./scripts/smoke.sh && git status --short`
 
-## G10 — Pre-final self-review (2.5 h)
+## G10 — Design doc v1.4, bugs 4 and 5 (3 h)
 - [ ] Done
-- **Branch:** `test/self-review`
-- **Goal:** Run the Professor's grading process on ourselves before the final: fresh sabotages, a bug hunt for combinations, and a review of mutation survivors. Fixing only the midterm findings is not enough (midterm report, priority 5).
-- **Read first:** `MIDTERM_FEEDBACK.md` §12 (sabotage categories), §10 (negative-scenario matrix), §11; DD 3.6.
-- **Files/Packages Touched:** new `SELF_REVIEW.md`; test files across `internal/`; production code only to fix defects found, each with a regression test.
+- **Branch:** `fix/early-final-bugs`
+- **Goal:** Settle every document decision from the early-final review first (as after the midterm: docs before code), then fix the two open confirmed bugs. Bug 6 is already fixed (G8) and needs no work.
+- **Read first:** `EARLY_FINAL_FEEDBACK.md` §6 (cluster H and "Decisions to write down"), §15 (bugs 4 and 5), Appendix C (tests H4, H5, H5b); DD 1.2, 2.1, 2.1.1, 2.2.2, 2.3.3.4, 2.4.6, 2.8, 3.2, 4.4; ARCHITECTURE §3.2, §3.3, §8, §9, §12, §14.
+- **Files/Packages Touched:** `docs/design-doc.md`, `ARCHITECTURE.md` (the hook asks you for each edit); `cmd/tinycask/main.go`; `internal/engine/errors.go`; `internal/server/errors.go`, `commands.go`; their tests.
 - **Dependencies:** G9.
 - **Parts and Acceptance Criteria:**
+  - **A. Design doc v1.4 and ARCHITECTURE** (Opus proposes each change, you confirm each; a new changelog section for v1.4 with a reason per change):
+    - DD 2.3.3.4: an 11th engine error `ErrIO` for a failed system call; the fallback for an unmatched lower-layer error is `ErrIO`; `ErrCorrupt` stays for records and hints that failed validation. ARCHITECTURE §8 and §9 get the reply for `ErrIO`.
+    - DD 2.8 item 1 restored: every parameter has a flag, including `-compact-max-bytes` and an idle-timeout flag; ARCHITECTURE §12 rows to match.
+    - The decisions the report asks to write down: pipeline depth and the write timeout a client may rely on (DD 2.1); every parser limit and syntax rule that differs from Redis (8 arguments, 1 MiB bulk, 64 KiB inline line, bare `LF` rejected, `$004` and `$-0` accepted) in DD 2.1.1; the `SET a b c` reply, the error texts and the exit codes (2 for a flag error, 1 for a failed `Open`) as deliberate choices; `Open` with a file ID of 4294967295; how a name such as `compact_…_0000000003.data.tmp` is treated (DD 2.1 item 5); one `CompactRatio` range everywhere; whether "value above the limit" over the socket is a protocol error or `-ERR … value too large` (DD 2.8).
+    - DD 3.2: how the byte-for-byte Redis comparison runs (skips without `redis-server`; CI installs Redis 8.12 and always runs it).
+    - The fourth extension, **hint files for sealed segments**, specified for G11: removed from the non-goals (DD 1.2, ARCHITECTURE §14); file names (ARCHITECTURE §3.3); when the hint is written (after a roll, by an owned background writer, and for sealed segments without a hint at `Open`); sync order (hint fsynced before its rename, directory synced after); trust rules (DD 2.4.6: never trusted over its data file, never used for the file that gets the torn-tail search rule); a failed hint write never affects data and only means a full scan; what a merge does with its inputs' hints; the benchmark target (DD 4.1) and the core-size note (DD 4.4).
+  - **B. Bug 4, flags:** `-compact-max-bytes` and the idle-timeout flag with positivity checks. The report's test H4, renamed by what it checks, passes; `TestParseConfig_Defaults` and `TestParseConfig_Values` cover both fields.
+  - **C. Bug 5, `ErrIO`:**
+    - `translate` falls back to `ErrIO`; `TestTranslate_Table` gets an "other I/O error" row; the about 15 tests that expected the old fallback are updated to the new class, not loosened.
+    - The report's tests H5 (`mkdir` fails with permission denied) and H5b (`SET` while a write fails with an I/O error, through the server) pass under names that say what they check.
+    - The server reply for `ErrIO` follows the decision of part A and has a `commands_test.go` row.
+- **Verification Command:** `make check && go test -race -count=1 -run 'ParseConfig|Translate|UnusableDirectory|FailedWrite' ./cmd/tinycask/ ./internal/engine/ ./internal/server/`
+
+## G11 — Hint files for sealed segments, the fourth extension (4 h, may take two sessions)
+- [ ] Done
+- **Branch:** `feature/segment-hints`
+- **Goal:** `Open` reads a trusted hint for every sealed segment and scans only the data no hint covers, which removes the known limitation "startup time is proportional to the data not covered by a trusted hint" (ARCHITECTURE §14). It is also the genuine core work that takes the core to ≥ 3,000 lines; never pad code to reach the number.
+- **Read first:** DD v1.4 as written in G10 (1.2, 2.2.2, 2.4.6, 2.5.4, 2.7.2, 4.1, 4.4); ARCHITECTURE §3.2, §3.3, §5.4, §5.5, §5.6, §6, §7.
+- **Files/Packages Touched:** `internal/storage` (hint naming and writing for segments), `internal/engine` (roll, `Open`, `Close`, recovery plan and hint path), `internal/compactor` only if a merge must handle its inputs' hints; their tests; `BENCHMARKS.md` (the `BenchmarkOpen` row).
+- **Dependencies:** G10 (part A specifies the extension).
+- **Parts and Acceptance Criteria:**
+  - **A. Writing:** after a roll, an owned background writer (context + `WaitGroup`, invariant 11) writes the hint of the sealed segment through the same writer as merge outputs: `.tmp`, fsync, rename, directory sync (invariant 7). `Close` cancels or waits for it. At `Open`, sealed segments without a hint are queued. Writing never holds `KeyDir.mu` and never blocks `Put`.
+  - **B. Reading:** recovery uses a segment hint only under the DD 2.4.6 trust rules and never for the file that gets the torn-tail search rule; a rejected or missing hint falls back to a full scan of that file. Counters (`Size`, `Live`, `Tomb`) are the same either way.
+  - **C. Compaction and drop:** a merge deletes the hints of its inputs with the inputs, in the order DD v1.4 gives; a crash between the steps never leaves a hint trusted for a file that no longer exists.
+  - **D. Tests:**
+    - Crash at every point of a hint write and of a merge that drops hinted inputs, both restart kinds (the existing crash-point loop).
+    - Fault tests for every call of the writer (failed write, sync, rename, directory sync): data is never affected; `Open` falls back to a scan.
+    - Property 7 (DD 3.4) extended: the KeyDir from segment hints equals the KeyDir from a full scan; the model test runs with segment hints on.
+    - Every reopen in `reopen()` checks both ways (with and without hints).
+  - **E. Numbers:** `BenchmarkOpen` for 1M keys with and without segment hints, recorded in `BENCHMARKS.md`. Core LOC by the DD 4.4 command, and by the Professor's classification (Appendix A of the report), both reported against ≥ 3,000.
+- **Verification Command:** `make check && go test -race -count=1 -run 'Hint|Crash|Fault|Model|Prop' ./internal/... && make bench`
+
+## G12 — Deterministic tests for missed sabotages and negative scenarios (3.5 h)
+- [ ] Done
+- **Branch:** `test/sabotage-gaps`
+- **Goal:** Every sabotage of the report that was missed, caught only by a randomized property, caught only in some runs or caught only as a hang gets one deterministic test, and every "missing" or "partly" cell of the report's negative-scenario table gets a test or a written reason.
+- **Read first:** `EARLY_FINAL_FEEDBACK.md` §9, §12, §13 (real gaps), §14, Appendix B (diffs of sabotages 21, 28, 37, 39, 40, 41, 45, 48), Appendix C (check tests).
+- **Files/Packages Touched:** test files in `internal/engine`, `internal/server`, `internal/storage`, `cmd/tinycask`; `internal/engine/commit.go` and `options.go` only for one new test hook between enqueueing a request and the leader check (sabotage 40).
+- **Dependencies:** G11 (new tests then cover segment hints too).
+- **Parts and Acceptance Criteria:**
+  - **A. Missed sabotages** (the report's check tests, renamed by what they check, with no report ids in names or comments):
+    - 28: `CompactStep` through the real window policy over a window with a dirty predecessor keeps the tombstone, then reopens with and without hints; property 10b reopens and compares with the model after each step.
+    - 37: `Close` does not return while a merge is held at `afterCopy`.
+    - 39: `INFO` with a fake whose `Segments` and `DataFiles` differ.
+    - 41: many simultaneous `Compact` callers never run two merges at once.
+    - 45: a client that sends a request every 200 ms outlives a 600 ms idle timeout.
+    - 48: a damaged value in a **sealed** segment gives `ErrCorrupt` from `Get`.
+    - 21: the `TestWindow_Select` row `fc(100, 50, 50)`, `fc(100, 40, 30)`, budget 100, ratio 0.5 → `Start: 1`.
+    - 40: a hook test that holds the first writer after it enqueues, starts a second, and fails at a deadline naming the stuck commit (not at the test timeout).
+    - Each of the eight sabotage diffs is replayed in a scratch copy (never a branch of this checkout) and fails the suite in 10 of 10 runs; the replay results go in the final message.
+  - **B. Negative scenarios:**
+    - Options validation checks the specific message (`ErrorContains`) or a sentinel, so an unrelated `Open` failure cannot pass.
+    - `Delete` with a failed fsync, directory sync and truncate (not only through `Put`).
+    - A damaged sealed file, then `Compact` and `CompactStep`: the merge fails and `Get` still reports `ErrCorrupt`.
+    - `CompactStep` on a read-only engine (`ErrReadOnly`, no file changed) and after `Close` (`ErrClosed`); `Close` on a read-only engine returns nil, twice.
+    - Through TCP to the real engine: a key of 1,024 bytes (`+OK`), 1,025 bytes (`-ERR … key too large`), a value of exactly 1 MiB, the "value above the limit" row as DD v1.4 defines it (with a smaller `-max-value-size`), a read-only engine, a closed engine, and two clients writing one key.
+    - `requireTranslatedIO` in `TestFault_EveryOpenCallFails` replaced by a table of call → exact expected error.
+  - **C. Mutation gaps and fault points:** the parser gets `$\r\n` (error, no panic); a failed `readExact` while reading a hint (DD 3.5: every fault point executed).
+- **Verification Command:** `make check && go test -race -count=10 -run 'Close|Info|Compact|Idle|Get|Window|Hook|Delete|ReadOnly|Server' ./internal/... ./cmd/...`
+
+## G13 — Reference and end-to-end tests, test quality (3.5 h)
+- [ ] Done
+- **Branch:** `test/reference-and-e2e`
+- **Goal:** The kinds of test that need something from outside the code (a reference server, the real binary) exist, and the suite is easier to read and harder to fool.
+- **Read first:** `EARLY_FINAL_FEEDBACK.md` §7, §9 ("Comparison with Redis", "End to end", "Documents compared with the code", "Oracles"), §10 (generator reach), §11, §16; DD 2.1.1, 3.2, 3.4; ARCHITECTURE §12, §13.
+- **Files/Packages Touched:** `cmd/tinycask/*_test.go`; `.github/workflows/ci.yml`; test files and helpers across `internal/`; `internal/engine/options.go` and `internal/compactor/compactor.go` (hook layout only); `internal/vfs/vfstest/promises.go` (a comment).
+- **Dependencies:** G12.
+- **Parts and Acceptance Criteria:**
+  - **A. Redis comparison (DD 3.2):** a test in `cmd/tinycask` starts `redis-server` on a free port and TinyCask in-process, sends every request DD 2.1.1 requires to be identical (plus the listed differences, which it allows), and compares bytes. It skips when `redis-server` is not on the `PATH`; the CI job installs Redis 8.12 and fails if the test skipped there.
+  - **B. End to end:** a test runs `go build` into a temporary directory, starts the binary on a free port with `-compact-max-bytes`, sends `SET`/`GET`, stops it with `SIGTERM` and expects exit code 0; a bad flag gives exit code 2.
+  - **C. Docs held to the code:** a test compares the flag names and defaults of ARCHITECTURE §12 with the flag set of `parseConfig`.
+  - **D. Readability:**
+    - No report ids ("sabotage N", "midterm bug H1") or roadmap ids (`G6`, `G6b`…) in any comment; describe the behaviour, keep `DD x.y`.
+    - The seven test hooks of `engine.Options` in one unexported `testHooks` struct; `compactor.Job`'s two exported hooks in one `Hooks` field.
+    - Fault tests find the ordinal of the failing call from the simulator's call log (counted from a mark), not by hand.
+    - The five multi-behaviour tests of the report's §11 split, one behaviour per test.
+    - `testOptions(lim, mods...)` with `withSync`, `withSegmentSize`; power-loss tests show their sync policy.
+    - `recordSize` in tests computed from the DD 2.2.1 layout (`headerSize = 21`), not from `storage.RecordSize`.
+  - **E. Generator reach:** weighted value sizes (0, 1, 100, 255, 256, 4,096, 65,536 and random), key lengths from 1 to the limit + 1, `MaxValueSize` per run, all three sync policies in property 9 with the DD 2.7.1 prefix oracle, and a storage log longer than one 64 KiB read chunk. A reach test calls each generator 1,000 times and asserts the extremes appear.
+  - **F. Oracles:** `vfstest/promises.go` says what the simulator does not model (garbage bytes after a power loss, data loss after a failed fsync); the invariant checker gets its own offset arithmetic from DD 2.2.1 instead of production `RecordOffset`/`ValueOffset`.
+- **Verification Command:** `make check && go test -race -count=1 ./cmd/tinycask/ && go test -race -count=3 ./...`
+
+## G14 — Pre-final self-review (3 h)
+- [ ] Done
+- **Branch:** `test/self-review`
+- **Goal:** Run the Professor's grading process on ourselves before the final: fresh sabotages, a bug hunt for combinations, a review of mutation survivors, a comparison with Redis on new inputs, and a check of every document claim. Fixing only the listed findings is not enough (midterm priority 5; early-final §17).
+- **Read first:** `EARLY_FINAL_FEEDBACK.md` §1 (how terms are defined), §8, §12, §13, §14 (the nine sabotage categories), §16; `MIDTERM_FEEDBACK.md` §10–§12; DD 3.5, 3.6.
+- **Files/Packages Touched:** new `SELF_REVIEW.md`; `MUTATION.md`; `README.md`; `BENCHMARKS.md`; DD 3.6 (the hook asks you); test files across `internal/`; production code only to fix defects found, each with a regression test.
+- **Dependencies:** G13.
+- **Parts and Acceptance Criteria:**
   - **A. Sabotage round:**
-    - At least 15 new sabotages, designed from the DD and the code without looking at the tests, and covering every category in the midterm report's §12 list.
-    - Each one is applied in a temporary copy of the repository under the scratchpad (never as a branch of this checkout), run with `make test`, and recorded in `SELF_REVIEW.md` (caught or not, by which test).
-    - Every uncaught sabotage gets a test that catches it.
-  - **B. Negative-scenario matrix:**
-    - Rebuild the midterm §10 matrix (operations × failure classes) for the finished system, including compaction, hints, group commit and the server.
-    - Every M or P cell gets a test or a written reason.
-  - **C. Mutation review:** a fresh `make mutate` run, with every survivor in `MUTATION.md` reclassified.
-  - **D. Combination hunt:** at least five two-condition scenarios not yet tested (e.g. a compaction during a power loss after a restart, a rejected hint plus a torn newest segment, a group-commit batch that spans a roll with a failed sync) as tests. Any bug found is fixed.
+    - At least 20 new sabotages, designed from the DD and the code without looking at the tests, covering all nine categories of the early-final §14 list, and including segment hints, `ErrIO` and the new flags.
+    - Each one is applied in a temporary copy of the repository under the scratchpad (never as a branch of this checkout), run with `make test` several times, and recorded in `SELF_REVIEW.md` as CAUGHT, INTERMITTENT or NOT CAUGHT, with the catching test.
+    - Every sabotage that is not CAUGHT gets a deterministic test.
+  - **B. Negative-scenario matrix:** rebuild the early-final §12 table (operations × failure classes) for the finished system, including segment hints and the server; every "missing" or "partly" cell gets a test or a written reason.
+  - **C. Mutation review:** a fresh `make mutate`. `MUTATION.md` is marked as the record of one run with the measured commit hash; every survivor is classified (real gap, equivalent, defensible) and keyed by file, mutation type and the source line's text, not by line number; real gaps get tests.
+  - **D. Combination hunt:** at least five two-condition scenarios not yet tested (for example a step during a power loss after a restart, a rejected segment hint plus a torn newest segment, a group-commit batch that spans a roll with a failed sync, a hint write cancelled by `Close`), as tests. Any bug found is fixed.
+  - **E. Claims:** every claim in `README.md`, `BENCHMARKS.md`, DD 3.5/3.6 and ARCHITECTURE §12–§14 checked against a run; DD 3.6 regenerated from the clauses the tests cite; final core LOC reported. You tag the release.
 - **Verification Command:** `make check && test -s SELF_REVIEW.md && make mutate && go test -race -count=5 ./...`
 
 ---
@@ -455,6 +554,8 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 | Property 1 keeps finding bugs | G8 exceeds 5 h | Good news, but time-box: fix what is found, lower the default iteration count, keep open seeds as regression cases |
 | Performance targets missed | G9 numbers below the DD table | Report honestly in `BENCHMARKS.md`; no caching or other new features |
 | `redis-benchmark` incompatibility | handshake commands fail the run | Answer the specific command with a harmless reply inside G7; do not implement more of Redis |
-| Time runs short | fewer groups done than planned | Cut in this order: G9 mixed-under-compaction run, G6 automatic trigger, part D of G10 |
+| Segment hints (G11) overrun | not green after two sessions | Ship writing at roll and reading at `Open` first (parts A, B, D); hint backfill at `Open` can wait. Do not drop the crash tests |
+| Core still below 3,000 after G11 | G11 part E count < 3,000 | Stop and ask; never pad code |
+| Time runs short | fewer groups done than planned | Cut in this order: G13 parts D–F, part D of G14, G13 part C |
 
-Never cut: G1, G2, G3, G5 part D, G8 part A. They are the project's crash-safety claim.
+Never cut: G1, G2, G3, G5 part D, G8 part A, G10, G11, G12 part A, G14 parts A and C. The first five are the project's crash-safety claim; the rest are the open findings of the early-final review and the process the final grading repeats.

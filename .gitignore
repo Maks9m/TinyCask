@@ -26,4 +26,5 @@ coverage.html
 .vscode/
 *.swp
 
-MIDTERM_*
+*_PLAN.md
+*_FEEDBACK.md
