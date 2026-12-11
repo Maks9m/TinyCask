@@ -88,6 +88,8 @@ func TestReadRequest_ProtocolErrors(t *testing.T) {
 		{"header too long", "*000000000000000000000001\r\n"},
 		{"not a bulk", "*1\r\n:4\r\n"},
 		{"empty bulk header", "*1\r\n\r\n"},
+		// An empty length must be refused before its first byte is read.
+		{"empty bulk length", "*1\r\n$\r\n"},
 		{"negative bulk", "*1\r\n$-1\r\n"},
 		{"bulk length overflow", "*1\r\n$99999999999999999999\r\n"},
 		{"bulk without CRLF", "*1\r\n$4\r\nPINGxx"},

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -25,6 +26,72 @@ func TestEngine_GetDetectsBitRotInValue(t *testing.T) {
 	requireOnlyEngineError(t, err, ErrCorrupt)
 	require.ErrorIs(t, err, storage.ErrCorrupt)
 	assertValue(t, e, "other", "fine")
+}
+
+// TestEngine_GetDetectsBitRotInSealedSegment (DD 2.3.2.4): the CRC is
+// checked on every read, not only in the active segment. A flipped byte in
+// a value of sealed segment 1 makes Get of that key ErrCorrupt; a key in
+// the active segment still reads.
+func TestEngine_GetDetectsBitRotInSealedSegment(t *testing.T) {
+	e, fsys := openSim(t)
+	require.NoError(t, e.Put([]byte("k"), []byte("value")))
+	forceRoll(t, e)
+	require.NoError(t, e.Put([]byte("other"), []byte("fine")))
+	require.Equal(t, uint32(2), activeID(t, e), "k is in the sealed segment 1")
+	flipByte(t, fsys, testDir, storage.SegmentName(1), recordSize("k", "value")-1)
+
+	_, err := e.Get([]byte("k"))
+	requireOnlyEngineError(t, err, ErrCorrupt)
+	require.ErrorIs(t, err, storage.ErrCorrupt)
+	assertValue(t, e, "other", "fine")
+}
+
+// TestCompact_DamagedSealedFileFailsMerge (DD 2.3.2.4, DD 2.5.6): a merge
+// that copies a value whose CRC fails stops with ErrCorrupt before its
+// output is renamed. No output is left, the engine stays writable, Get of
+// the damaged key still reports ErrCorrupt and the other keys still read,
+// for a full merge and for a step.
+func TestCompact_DamagedSealedFileFailsMerge(t *testing.T) {
+	modes := map[string]func(*Engine) error{
+		"Compact": func(e *Engine) error { return e.Compact(context.Background()) },
+		"CompactStep": func(e *Engine) error {
+			ran, err := e.CompactStep(context.Background())
+			if !ran {
+				return fmt.Errorf("test: no step ran: %w", err)
+			}
+			return err
+		},
+	}
+	for name, merge := range modes {
+		t.Run(name, func(t *testing.T) {
+			e, fsys := openSim(t)
+			require.NoError(t, e.Put([]byte("k"), []byte("value"))) // seg 1, first record
+			for range 3 {                                           // stale PUTs of x: segment 1 is mostly garbage, a step's window
+				require.NoError(t, e.Put([]byte("x"), []byte(strings.Repeat("g", 100))))
+			}
+			require.NoError(t, e.Put([]byte("x"), []byte("2")))
+			forceRoll(t, e)
+			require.NoError(t, e.Put([]byte("y"), []byte("1")))
+			flipByte(t, fsys, testDir, storage.SegmentName(1), recordSize("k", "value")-1)
+			before := dataFiles(t, fsys, testDir)
+
+			err := merge(e)
+			requireOnlyEngineError(t, err, ErrCorrupt)
+			require.ErrorIs(t, err, storage.ErrCorrupt)
+
+			for _, f := range dataFiles(t, fsys, testDir) {
+				assert.False(t, strings.HasPrefix(f, "compact_"), "merge output left: %s", f)
+			}
+			assert.Subset(t, dataFiles(t, fsys, testDir), before, "no input was dropped")
+			assert.False(t, e.Stats().ReadOnly)
+			assert.Zero(t, e.Stats().Compactions)
+			_, err = e.Get([]byte("k"))
+			requireOnlyEngineError(t, err, ErrCorrupt)
+			assertValue(t, e, "x", "2")
+			assertValue(t, e, "y", "1")
+			require.NoError(t, e.Put([]byte("z"), []byte("1")), "the engine still takes writes")
+		})
+	}
 }
 
 // TestCrash_TornTombstoneKeepsOldValue (DD 2.4.4, DD 2.3.1.7): a Delete torn

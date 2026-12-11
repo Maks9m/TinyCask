@@ -56,6 +56,57 @@ func TestFault_SegmentHintRecoverySizeData(t *testing.T) {
 	}
 }
 
+// TestFault_SegmentHintRecoveryRead (DD 2.4.6, DD 3.5): a failed read of a
+// segment hint's header, or a short read that returns no error, rejects
+// that hint only. A warning is logged, that segment is scanned instead and
+// its hint deleted, the other segments still load from their hints, the
+// KeyDir equals a full scan, and Open succeeds.
+func TestFault_SegmentHintRecoveryRead(t *testing.T) {
+	cases := []struct {
+		name  string
+		short bool // a short count with no error, else a failed read
+	}{
+		{"read fails", false},
+		{"read short without error", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sim := simfs.New()
+			opts := testOptions(limits{})
+			h, hinted := hintedDir(t, sim, opts)
+			want, wantLive := fullScanKeyDir(t, sim, opts, h)
+			logs := newLogRecorder()
+			opts.Logger = logs.logger()
+
+			// Recovery's first read is the header of the first hint in
+			// replay order, that of hinted[0].
+			counting := newReadCountFS(sim)
+			if c.short {
+				sim.FailNthPartial(simfs.OpReadAt, 1, nil, 5)
+			} else {
+				sim.FailNth(simfs.OpReadAt, 1, nil)
+			}
+			e, err := Open(counting, testDir, opts)
+			require.NoError(t, err, "a bad hint never fails Open")
+			t.Cleanup(func() { require.NoError(t, e.Close()) })
+			assert.False(t, sim.Disarm(simfs.OpReadAt), "the fault fired")
+			atOpen := counting.counts()
+			checkInvariants(t, sim, testDir, e)
+			checkCounters(t, sim, testDir, e)
+
+			assert.True(t, logs.has(warnHintRejected), "a warning is logged")
+			assert.Positive(t, atOpen[storage.SegmentName(hinted[0])], "the segment of the rejected hint is scanned")
+			for _, id := range hinted[1:] {
+				assert.Zero(t, atOpen[storage.SegmentName(id)], "seg %d: its hint is still trusted", id)
+			}
+			assert.NotContains(t, mustList(t, sim, testDir), segmentHintNames(hinted[0])[0], "the rejected hint is deleted")
+			assert.Equal(t, want, keydirOf(e, h))
+			assert.Equal(t, wantLive, e.liveBytes.Load())
+			h.check(t, e)
+		})
+	}
+}
+
 // TestFault_SegmentHintRecoveryRemoveRejected (DD 2.4.5, DD 2.4.6, DD 2.7.2,
 // DD 2.4.4): a failed Remove or SyncDir while recovery deletes a segment
 // hint, one that failed a trust rule or one whose segment's torn tail is

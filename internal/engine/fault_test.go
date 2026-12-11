@@ -74,6 +74,64 @@ func TestFault_FailedTombstoneKeepsKey(t *testing.T) {
 	require.NoError(t, e.Delete([]byte("k")))
 }
 
+// TestFault_DeleteDamageMakesReadOnly (DD 2.3.1.7, DD 2.7.3): a Delete
+// takes the commit path of Put, and each failure that damages the store
+// fails it the same way: ErrReadOnly with the cause in the chain, KeyDir
+// unchanged (the key still reads), and every later write refused.
+func TestFault_DeleteDamageMakesReadOnly(t *testing.T) {
+	tests := []struct {
+		name    string
+		sync    SyncPolicy
+		key     string // the key deleted; "fill" makes the Delete roll
+		arm     func(*simfs.SimFS)
+		wantSeg []string // data files after the failure
+	}{
+		{"failed batch fsync", SyncAlways, "k", func(f *simfs.SimFS) {
+			f.FailNth(simfs.OpSync, 1, nil)
+		}, []string{storage.SegmentName(1)}},
+		{"failed truncate after a failed append", SyncInterval, "k", func(f *simfs.SimFS) {
+			f.FailNthPartial(simfs.OpWrite, 1, simfs.ErrInjected, 4)
+			f.FailNth(simfs.OpTruncate, 1, nil)
+		}, []string{storage.SegmentName(1)}},
+		{"failed seal fsync on roll", SyncInterval, "fill", func(f *simfs.SimFS) {
+			f.FailNth(simfs.OpSync, 1, nil)
+		}, []string{storage.SegmentName(1)}},
+		{"failed directory sync on roll", SyncInterval, "fill", func(f *simfs.SimFS) {
+			f.FailNth(simfs.OpSyncDir, 1, nil)
+		}, []string{storage.SegmentName(1), storage.SegmentName(2)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := simfs.New()
+			opts := testOptions(limits{})
+			opts.Sync = tc.sync
+			e := openTest(t, fsys, opts)
+			want := "v"
+			if tc.key == "fill" { // segment 1 is full, so the tombstone rolls
+				fillFirstSegment(t, e)
+				want = strings.Repeat("f", fillValueLen)
+			} else {
+				require.NoError(t, e.Put([]byte(tc.key), []byte(want)))
+			}
+			before := e.Stats()
+
+			tc.arm(fsys)
+			err := e.Delete([]byte(tc.key))
+			requireOnlyEngineError(t, err, ErrReadOnly)
+			require.ErrorIs(t, err, simfs.ErrInjected, "the cause stays in the chain")
+
+			assert.True(t, e.Stats().ReadOnly)
+			checkReadOnlyOwner(t, e)
+			assert.Equal(t, tc.wantSeg, dataFiles(t, fsys, testDir))
+			assertValue(t, e, tc.key, want)
+			assert.Equal(t, before.Keys, e.Stats().Keys, "KeyDir unchanged")
+			assert.Equal(t, before.LiveBytes, e.Stats().LiveBytes, "KeyDir unchanged")
+			requireOnlyEngineError(t, e.Delete([]byte(tc.key)), ErrReadOnly)
+			requireOnlyEngineError(t, e.Put([]byte("x"), []byte("y")), ErrReadOnly)
+		})
+	}
+}
+
 func TestFault_FailedTruncateMakesReadOnly(t *testing.T) {
 	e, fsys := openSim(t)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))

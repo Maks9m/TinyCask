@@ -61,6 +61,9 @@ func TestWindow_Select(t *testing.T) {
 		{"dirty window with stale PUTs and tombstones",
 			[]fileCounters{fc(100, 100, 0), fc(100, 40, 0), fc(100, 20, 30)}, 100, 0.5,
 			&windowChoice{Start: 1, End: 2, Clean: true, Reclaim: 60, Size: 100}},
+		{"tombstones are not stale PUTs: the predecessor stays clean",
+			[]fileCounters{fc(100, 50, 50), fc(100, 40, 30)}, 100, 0.5,
+			&windowChoice{Start: 1, End: 2, Clean: true, Reclaim: 60, Size: 100}},
 		{"after a dirty file, R excludes Tomb",
 			[]fileCounters{fc(100, 90, 0), fc(100, 0, 60)}, 100, 0.3,
 			&windowChoice{Start: 1, End: 2, Clean: false, Reclaim: 40, Size: 100}},
@@ -131,6 +134,41 @@ func TestIncremental_StepMergesTheSelectedWindow(t *testing.T) {
 	ran, err = e.CompactStep(context.Background())
 	require.NoError(t, err)
 	assert.False(t, ran, "no garbage left: no admissible window")
+	reopenBothWays(t, e, sim, opts, h)
+}
+
+// TestIncremental_CompactStepWithDirtyPredecessorKeepsTombstone (DD 2.5.2,
+// DD 2.5.8): the window CompactStep picks itself (not one a test names) is
+// segment 2, whose predecessor holds a stale PUT of the deleted key a. The
+// step must pass "dirty predecessors" to the merge, which then keeps a's
+// tombstone, so a stays deleted after a reopen with and without hints.
+func TestIncremental_CompactStepWithDirtyPredecessorKeepsTombstone(t *testing.T) {
+	sim := simfs.New()
+	opts := testOptions(limits{})
+	opts.CompactMaxBytes = 340 // seg 2 (337 B) fits; seg 1 + seg 2 (383 B) do not
+	e := openTest(t, sim, opts)
+	h := newHistory()
+	h.put(t, e, "a", "1") // seg 1: a's PUT goes stale below
+	h.put(t, e, "b", "1")
+	forceRoll(t, e)
+	h.del(t, e, "a") // seg 2: a's tombstone and three stale PUTs of c
+	for i := range 4 {
+		h.put(t, e, "c", strings.Repeat("x", 50)+string(rune('0'+i)))
+	}
+	h.put(t, e, "d", "1")
+	forceRoll(t, e)
+	h.put(t, e, "e", "1") // seg 3: no garbage
+	forceRoll(t, e)
+
+	ran, err := e.CompactStep(context.Background())
+	require.NoError(t, err)
+	require.True(t, ran)
+	out := compact(2, 2, 5)
+	require.Equal(t, []storage.FileName{seg(1), out, seg(3)}, e.store.SealedFiles(), "the step picked seg 2 alone")
+	recs := decodeAll(t, readFile(t, sim, testDir+"/"+out.String()))
+	require.NotEmpty(t, recs)
+	assert.Equal(t, storage.TypeDelete, recs[0].typ, "a's tombstone is kept: seg 1 still holds a PUT of a")
+	assert.Equal(t, []byte("a"), recs[0].key)
 	reopenBothWays(t, e, sim, opts, h)
 }
 
@@ -237,6 +275,45 @@ func TestIncremental_StepAfterClose(t *testing.T) {
 	ran, err := e.CompactStep(context.Background())
 	requireOnlyEngineError(t, err, ErrClosed)
 	assert.False(t, ran)
+}
+
+// TestIncremental_CompactStepOnReadOnlyEngine (DD 2.3.1.7, DD 2.5): a step
+// on a store that refuses writes is refused with ErrReadOnly before it
+// touches a file, as Compact is; reads still work.
+func TestIncremental_CompactStepOnReadOnlyEngine(t *testing.T) {
+	sim := simfs.New()
+	opts := testOptions(limits{})
+	e := openTest(t, sim, opts)
+	h := newHistory()
+	garbageInMiddle(t, e, h)
+	makeReadOnly(t, e, sim)
+	before, mark := snapshot(t, sim, testDir), len(sim.Log())
+
+	ran, err := e.CompactStep(context.Background())
+	requireOnlyEngineError(t, err, ErrReadOnly)
+	assert.False(t, ran)
+	assert.Empty(t, sim.Log()[mark:], "no file operation")
+	assert.Equal(t, before, snapshot(t, sim, testDir))
+	assert.Zero(t, e.Stats().Compactions)
+	h.check(t, e)
+}
+
+// TestClose_ReadOnlyEngine (ARCHITECTURE §5.7, DD 2.3.1.7): Close on an
+// engine whose store refuses writes (a failed truncate) returns nil, the
+// second time too, and frees LOCK: the damage was already reported to the
+// write that caused it.
+func TestClose_ReadOnlyEngine(t *testing.T) {
+	sim := simfs.New()
+	e, err := Open(sim, testDir, testOptions(limits{}))
+	require.NoError(t, err)
+	require.NoError(t, e.Put([]byte("k"), []byte("v")))
+	makeReadOnly(t, e, sim)
+
+	require.NoError(t, e.Close())
+	require.NoError(t, e.Close(), "a second Close returns nil")
+	requireLockFree(t, sim, testDir)
+	_, err = e.Get([]byte("k"))
+	requireOnlyEngineError(t, err, ErrClosed)
 }
 
 // TestAutoCompact_RunsStepsWhileConditionHolds (DD 2.5, "Умова запуску"):

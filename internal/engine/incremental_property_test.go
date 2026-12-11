@@ -223,7 +223,7 @@ func TestProperty_WindowPolicyIsOptimal(t *testing.T) {
 // property 10 (DD 2.5.8): after a random history, CompactStep repeated without new
 // writes ends; every step writes at most (1−r)/r bytes per byte it frees,
 // i.e. its output is at most (1−r) of its window; and the answers to Get
-// never change.
+// never change, also after a reopen (from segment hints) following each step.
 func TestProperty_IncrementalStepsTerminate(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
@@ -268,6 +268,13 @@ func TestProperty_IncrementalStepsTerminate(t *testing.T) {
 			require.LessOrEqual(rt, float64(written)*opts.CompactRatio, (1-opts.CompactRatio)*float64(freed)+1e-6,
 				"step %d wrote %d bytes to free %d (r = %v)", steps, written, freed, opts.CompactRatio)
 			requireModel(rt, e, model)
+			// A step's dropped tombstone shows only after a restart, when
+			// replay meets the older PUT it hid (DD 2.5.2).
+			require.NoError(rt, e.Close())
+			e, err = Open(fsys, testDir, opts)
+			require.NoError(rt, err)
+			requireModel(rt, e, model)
+			writeSegmentHints(tb, e)
 		}
 		require.Less(rt, steps, maxSteps, "steps without new writes end")
 		checkCounters(tb, fsys, testDir, e)

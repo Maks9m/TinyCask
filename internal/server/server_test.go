@@ -198,6 +198,24 @@ func TestServer_IdleTimeout(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "idle connection closed")
 }
 
+// DD 2.1, DD 2.8: the idle timeout counts from the last request, not from
+// the connect. A client that sends requests back to back for twice
+// IdleTimeout is never idle that long, so it is never closed. The timeout
+// is long enough that a pause of the test process cannot reach it.
+func TestServer_ActiveConnectionOutlivesIdleTimeout(t *testing.T) {
+	t.Parallel()
+	const idle = time.Second
+	log, logBuf := testLogger(t)
+	ts := startServer(t, newFakeStore(), Options{IdleTimeout: idle, Logger: log})
+	cl := dial(t, ts.addr)
+	start := time.Now()
+	for time.Since(start) < 2*idle {
+		cl.send("PING\r\n")
+		cl.expect("+PONG\r\n")
+	}
+	assert.NotContains(t, logBuf.String(), "idle connection closed")
+}
+
 // pipeListener hands out the server ends of net.Pipe connections, whose
 // writes block until the client reads: a client that never reads makes the
 // server hit its write deadline deterministically.

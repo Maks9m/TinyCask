@@ -70,7 +70,8 @@ func TestOpen_IgnoresUnknownFiles(t *testing.T) {
 func TestOpen_RejectsNegativeSegmentSize(t *testing.T) {
 	fsys := simfs.New()
 	_, err := Open(fsys, testDir, Options{MaxSegmentSize: -1})
-	require.Error(t, err)
+	// The message names the option, so an unrelated Open failure cannot pass.
+	require.ErrorContains(t, err, "MaxSegmentSize -1 is negative")
 	assert.Empty(t, mustList(t, fsys, "/"), "invalid options must fail before touching the FS")
 }
 

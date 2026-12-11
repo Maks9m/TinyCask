@@ -317,19 +317,23 @@ func TestAutoCompact_CloseWaitsForTrigger(t *testing.T) {
 // TestOpen_RejectsBadAutoCompactOptions: impossible trigger settings fail
 // before the directory is touched.
 func TestOpen_RejectsBadAutoCompactOptions(t *testing.T) {
-	cases := map[string]Options{
-		"negative ratio":     {CompactRatio: -0.1},
-		"ratio above 1":      {CompactRatio: 1.5},
-		"NaN ratio":          {CompactRatio: math.NaN()},
-		"negative min bytes": {CompactMinBytes: -1},
-		"negative max bytes": {CompactMaxBytes: -1},
-		"negative interval":  {CompactInterval: -time.Second},
+	// want is in the message, so an unrelated Open failure cannot pass.
+	cases := map[string]struct {
+		opts Options
+		want string
+	}{
+		"negative ratio":     {Options{CompactRatio: -0.1}, "CompactRatio -0.1 is outside [0, 1]"},
+		"ratio above 1":      {Options{CompactRatio: 1.5}, "CompactRatio 1.5 is outside [0, 1]"},
+		"NaN ratio":          {Options{CompactRatio: math.NaN()}, "CompactRatio NaN is outside [0, 1]"},
+		"negative min bytes": {Options{CompactMinBytes: -1}, "CompactMinBytes -1 is negative"},
+		"negative max bytes": {Options{CompactMaxBytes: -1}, "CompactMaxBytes -1 is negative"},
+		"negative interval":  {Options{CompactInterval: -time.Second}, "CompactInterval -1s is negative"},
 	}
-	for name, opts := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			fsys := simfs.New()
-			_, err := Open(fsys, testDir, opts)
-			require.Error(t, err)
+			_, err := Open(fsys, testDir, tc.opts)
+			require.ErrorContains(t, err, tc.want)
 			assert.Empty(t, snapshot(t, fsys, testDir), "nothing was created")
 		})
 	}

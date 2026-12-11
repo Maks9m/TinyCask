@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -326,6 +327,30 @@ func TestHint_ReadErrorIsBadHint(t *testing.T) {
 		requireHintRule(t, err, hintReadFailed)
 		require.ErrorIs(t, err, errHintRead)
 	}
+}
+
+// shortReaderAt returns at most limit bytes per read and no error: a reader
+// that breaks the io.ReaderAt contract.
+type shortReaderAt struct {
+	data  []byte
+	limit int
+}
+
+func (r shortReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return copy(p[:min(len(p), r.limit)], r.data[off:]), nil
+}
+
+// TestHint_ShortReadWithoutErrorIsBadHint (ARCHITECTURE §3.2, DD 3.5): a
+// read that returns fewer bytes than asked and no error rejects the hint
+// as a failed read, with io.ErrUnexpectedEOF as the cause; it is never
+// taken as the end of the hint.
+func TestHint_ShortReadWithoutErrorIsBadHint(t *testing.T) {
+	t.Parallel()
+	golden := readGolden(t, "hint_v2.hex")
+	err := readHint(shortReaderAt{data: golden, limit: 5}, int64(len(golden)), goldenHintData(),
+		goldenHintDataSize, 1, func(HintEntry) error { return nil })
+	requireHintRule(t, err, hintReadFailed)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 // spotFailingReaderAt fails only the reads that cover byte failAt.
