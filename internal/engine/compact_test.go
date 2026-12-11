@@ -201,43 +201,49 @@ func TestCompact_StepOrder(t *testing.T) {
 // TestFault_Compact (DD 2.5.7, DD 2.7.3): a failed fsync of a file or the
 // directory makes the engine read-only; any other failure leaves it
 // writable with no .tmp left. Either way every key still reads back, and
-// after reopen the state is unchanged. Call numbers count from Compact:
-// the roll does sync 1, create 1 and syncdir 1; the active segment's sync
-// before the commit is sync 2 (DD 2.5.3); the output sync 3, close 1,
-// rename 1, syncdir 2; the hint create 3, sync 4, close 2, rename 2,
-// syncdir 3; the register sync 5; the drop syncdir 4.
+// after reopen the state is unchanged. Each call is found in the log of a
+// dry run of the same merge; the hint's calls are TestFault_CompactHint's.
 func TestFault_Compact(t *testing.T) {
+	dry := simfs.New()
+	opts := testOptions(limits{})
+	buildCompactable(t, dry, opts)
+	e := openTest(t, dry, opts)
+	sealed := activeID(t, e)
+	ops := loggedBy(dry, func() { require.NoError(t, e.Compact(context.Background())) })
+	m := sealed + 1 // the output; the roll made m+1 the active segment
+	tmp, data, dir := mergedTmpName(m), mergedName(m), filepath.Base(testDir)
+	rename := "rename " + tmp + " " + data
+
 	cases := []struct {
 		name     string
-		op       simfs.Op
-		n        int
+		call     call
 		want     error
 		readOnly bool
 	}{
-		{"roll sync", simfs.OpSync, 1, ErrReadOnly, true},
-		{"create tmp", simfs.OpCreate, 2, ErrIO, false},
-		{"write tmp", simfs.OpWrite, 3, ErrIO, false},
-		{"sync active segment", simfs.OpSync, 2, ErrReadOnly, true},
-		{"sync tmp", simfs.OpSync, 3, ErrReadOnly, true},
-		{"close tmp", simfs.OpClose, 1, ErrIO, false},
-		{"rename", simfs.OpRename, 1, ErrIO, false},
-		{"syncdir after rename", simfs.OpSyncDir, 2, ErrReadOnly, true},
-		// sync 4 and syncdir 3 are the hint's: TestFault_CompactHint.
-		{"register sync", simfs.OpSync, 5, ErrReadOnly, true},
-		{"remove input", simfs.OpRemove, 1, ErrIO, false},
-		{"syncdir after drop", simfs.OpSyncDir, 4, ErrReadOnly, true},
+		{"roll sync", call{entry: "sync " + storage.SegmentName(sealed)}, ErrReadOnly, true},
+		{"create tmp", call{entry: "create " + tmp}, ErrIO, false},
+		{"write tmp", call{entry: "write " + tmp}, ErrIO, false},
+		{"sync active segment", call{entry: "sync " + storage.SegmentName(m+1)}, ErrReadOnly, true},
+		{"sync tmp", call{entry: "sync " + tmp}, ErrReadOnly, true},
+		{"close tmp", call{entry: "close " + tmp}, ErrIO, false},
+		{"rename", call{entry: rename}, ErrIO, false},
+		{"syncdir after rename", call{entry: "syncdir " + dir, after: rename}, ErrReadOnly, true},
+		{"register sync", call{entry: "sync " + data}, ErrReadOnly, true},
+		{"remove input", call{entry: "remove *"}, ErrIO, false},
+		{"syncdir after drop", call{entry: "syncdir " + dir, last: true}, ErrReadOnly, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			op, n := ordinal(t, ops, c.call)
+			t.Logf("fails %s call %d", op, n)
 			fsys := simfs.New()
-			opts := testOptions(limits{})
 			h := buildCompactable(t, fsys, opts)
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(t, err)
 
-			fsys.FailNth(c.op, c.n, nil)
+			fsys.FailNth(op, n, nil)
 			err = e.Compact(context.Background())
-			assert.False(t, fsys.Disarm(c.op), "the fault fired")
+			assert.False(t, fsys.Disarm(op), "the fault fired")
 			requireTranslatedIO(t, err, simfs.ErrInjected)
 			requireOnlyEngineError(t, err, c.want)
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)

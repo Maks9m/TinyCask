@@ -503,7 +503,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=10 -run 'Close|Info|Compact|Idle|Get|Window|Hook|Delete|ReadOnly|Server' ./internal/... ./cmd/...`
 
 ## G13 — Reference and end-to-end tests, test quality (3.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `test/reference-and-e2e`
 - **Goal:** The kinds of test that need something from outside the code (a reference server, the real binary) exist, and the suite is easier to read and harder to fool.
 - **Read first:** `EARLY_FINAL_FEEDBACK.md` §7, §9 ("Comparison with Redis", "End to end", "Documents compared with the code", "Oracles"), §10 (generator reach), §11, §16; DD 2.1.1, 3.2, 3.4; ARCHITECTURE §12, §13.

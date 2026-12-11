@@ -52,7 +52,7 @@ func TestHook_AfterEnqueueOneRequestLeads(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
 	p := newPause(t)
-	opts.afterEnqueue = p.hook
+	opts.hooks.afterEnqueue = p.hook
 	opts.Sync = SyncAlways // one fsync per batch shows the batch
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -98,7 +98,7 @@ func requireWriterLockHeld(tb testing.TB, e *Engine) {
 	}
 }
 
-// TestHook_AfterAppendSameKeyPuts (DD 2.3.1.5; catches sabotage 12): Put A
+// TestHook_AfterAppendSameKeyPuts (DD 2.3.1.5): Put A
 // is paused between its append and its KeyDir update. Put B of the same key
 // queues behind it and must not overtake: KeyDir ends at B, the last record
 // in the log, before and after reopen.
@@ -106,7 +106,7 @@ func TestHook_AfterAppendSameKeyPuts(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
 	p := newPause(t)
-	opts.afterAppend = p.hook
+	opts.hooks.afterAppend = p.hook
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, e.Close()) })
@@ -131,15 +131,15 @@ func TestHook_AfterAppendSameKeyPuts(t *testing.T) {
 	assertValue(t, reopen(t, fsys, fsys, testDir, testOptions(limits{})), "k", "B")
 }
 
-// TestHook_AfterDeleteCheckSameKeyDeletes (DD 2.3.1.3.2; catches sabotages
-// 17 and 18): Delete 1 is paused between its "key exists" check and its
+// TestHook_AfterDeleteCheckSameKeyDeletes (DD 2.3.1.3.2): Delete 1 is
+// paused between its "key exists" check and its
 // append. Delete 2 of the same key must see the result: exactly one succeeds
 // and exactly one tombstone is written.
 func TestHook_AfterDeleteCheckSameKeyDeletes(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
 	p := newPause(t)
-	opts.afterDeleteCheck = p.hook
+	opts.hooks.afterDeleteCheck = p.hook
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, e.Close()) })
@@ -194,7 +194,7 @@ func TestHook_AfterLookupRetriesDroppedFile(t *testing.T) {
 	opts := testOptions(limits{})
 	var calls atomic.Int32
 	var e *Engine // set before the first Get; the hook runs in Get's goroutine
-	opts.afterLookup = func() {
+	opts.hooks.afterLookup = func() {
 		if calls.Add(1) == 1 {
 			require.NoError(t, e.store.Drop([]uint32{1}))
 			moveKeyToFile(t, e, "k", 2)
@@ -217,7 +217,7 @@ func TestHook_AfterLookupThreeMissesIsCorrupt(t *testing.T) {
 	opts := testOptions(limits{})
 	var calls atomic.Int32
 	var e *Engine // set before the first Get; the hook runs in Get's goroutine
-	opts.afterLookup = func() {
+	opts.hooks.afterLookup = func() {
 		if calls.Add(1) == 1 {
 			require.NoError(t, e.store.Drop([]uint32{1}))
 		}

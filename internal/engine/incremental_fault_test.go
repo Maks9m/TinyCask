@@ -31,7 +31,7 @@ import (
 // sets the same flag, for writes that land during its copy.
 func TestCrash_StepSyncsNewerRecordsBeforeCommit(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions(limits{}) // SyncInterval with a silent ticker: no interval fsync
+	opts := testOptions(limits{}, withSync(SyncInterval)) // a silent ticker: no interval fsync
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 	require.NoError(t, e.Put([]byte("k"), []byte("old")))
@@ -146,27 +146,42 @@ func TestFault_IncrementalNoSpace(t *testing.T) {
 // counters equal a recount of the files the Store serves (including after a
 // failure past Register), every key reads back, and a reopen holds the model.
 func TestFault_IncrementalFailures(t *testing.T) {
+	// Each call is found in the log of a dry run of the same step. A step
+	// does not roll, so the active segment it syncs before the commit
+	// (DD 2.5.3) is the one open before it.
+	dry := simfs.New()
+	dryEngine := openTest(t, dry, testOptions(limits{}))
+	garbageInMiddle(t, dryEngine, newHistory())
+	active := storage.SegmentName(activeID(t, dryEngine))
+	ops := loggedBy(dry, func() {
+		_, err := dryEngine.CompactStep(context.Background())
+		require.NoError(t, err)
+	})
+	tmp := logEntryField(t, ops, "create compact_", 1) // the output's .tmp comes first
+	data := logEntryField(t, ops, "rename "+tmp, 2)
+	rename := "rename " + tmp + " " + data
+	dir := filepath.Base(testDir)
+
 	cases := []struct {
 		name     string
-		op       simfs.Op
-		n        int
+		call     call
 		want     error
 		readOnly bool
 		same     bool // no file changed
 	}{
-		{"write copy", simfs.OpWrite, 1, ErrIO, false, true},
-		{"create tmp", simfs.OpCreate, 1, ErrIO, false, true},
-		// A step does not roll: sync 1 is the active segment's before the
-		// commit (DD 2.5.3), 2 the output's, 3 the hint's, 4 Register's.
-		{"sync active segment", simfs.OpSync, 1, ErrReadOnly, true, true},
-		{"sync output", simfs.OpSync, 2, ErrReadOnly, true, false},
-		{"syncdir after rename", simfs.OpSyncDir, 1, ErrReadOnly, true, false},
-		{"register sync", simfs.OpSync, 4, ErrReadOnly, true, false},
-		{"remove input", simfs.OpRemove, 1, ErrIO, false, false},
-		{"syncdir after drop", simfs.OpSyncDir, 3, ErrReadOnly, true, false},
+		{"write copy", call{entry: "write " + tmp}, ErrIO, false, true},
+		{"create tmp", call{entry: "create " + tmp}, ErrIO, false, true},
+		{"sync active segment", call{entry: "sync " + active}, ErrReadOnly, true, true},
+		{"sync output", call{entry: "sync " + tmp}, ErrReadOnly, true, false},
+		{"syncdir after rename", call{entry: "syncdir " + dir, after: rename}, ErrReadOnly, true, false},
+		{"register sync", call{entry: "sync " + data}, ErrReadOnly, true, false},
+		{"remove input", call{entry: "remove *"}, ErrIO, false, false},
+		{"syncdir after drop", call{entry: "syncdir " + dir, last: true}, ErrReadOnly, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			op, n := ordinal(t, ops, c.call)
+			t.Logf("fails %s call %d", op, n)
 			sim := simfs.New()
 			opts := testOptions(limits{})
 			e, err := Open(sim, testDir, opts)
@@ -175,10 +190,10 @@ func TestFault_IncrementalFailures(t *testing.T) {
 			garbageInMiddle(t, e, h)
 			before := snapshot(t, sim, testDir)
 
-			sim.FailNth(c.op, c.n, nil)
+			sim.FailNth(op, n, nil)
 			ran, err := e.CompactStep(context.Background())
 			assert.True(t, ran)
-			assert.False(t, sim.Disarm(c.op), "the fault fired")
+			assert.False(t, sim.Disarm(op), "the fault fired")
 			requireTranslatedIO(t, err, simfs.ErrInjected)
 			requireOnlyEngineError(t, err, c.want)
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)

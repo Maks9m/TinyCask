@@ -8,8 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The compaction swap (DD 2.5.5). Names contain "Compact" so the G5
-// verification command runs them.
+// The compaction swap (DD 2.5.5).
 
 // swapOf builds the swap that moves key from entry from to output m.
 func swapOf(key string, from Entry, m uint32, off int64) Swap {

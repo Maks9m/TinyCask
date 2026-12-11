@@ -35,7 +35,7 @@ func newBatchGate(opts *Options) *batchGate {
 		held:    make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	opts.afterAppend = func() {
+	opts.hooks.afterAppend = func() {
 		if g.armed.CompareAndSwap(true, false) {
 			close(g.held)
 			<-g.release

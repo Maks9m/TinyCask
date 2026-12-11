@@ -52,8 +52,7 @@ func writeSyncLog(log []string, mark int) []string {
 // exactly the acknowledged state.
 func TestFault_CommitRollSealFsyncFailsMidBatch(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions(limits{})
-	opts.Sync = SyncAlways
+	opts := testOptions(limits{}, withSync(SyncAlways))
 	g := newBatchGate(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -100,8 +99,7 @@ func TestFault_CommitRollSealFsyncFailsMidBatch(t *testing.T) {
 // segment. Every acknowledged write survives a power loss.
 func TestFault_CommitRollMidBatchSyncAlways(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions(limits{})
-	opts.Sync = SyncAlways
+	opts := testOptions(limits{}, withSync(SyncAlways))
 	g := newBatchGate(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -149,8 +147,7 @@ func TestCrash_CommitMidBatchFailedWriteThenRestart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
-			opts := testOptions(limits{})
-			opts.Sync = SyncAlways
+			opts := testOptions(limits{}, withSync(SyncAlways))
 			g := newBatchGate(&opts)
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(t, err)
@@ -195,8 +192,7 @@ func TestCrash_CommitMidBatchFailedWriteThenRestart(t *testing.T) {
 // is still there, also after a further power loss (DD 3.3 scenario 4).
 func TestCrash_CommitTornMidBatch(t *testing.T) {
 	fsys := simfs.New()
-	opts := testOptions(limits{})
-	opts.Sync = SyncAlways
+	opts := testOptions(limits{}, withSync(SyncAlways))
 	g := newBatchGate(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)

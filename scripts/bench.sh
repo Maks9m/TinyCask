@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end benchmark of the tinycask binary with the stock redis-benchmark
-# (ROADMAP G9 part B; DD 4.1, ARCHITECTURE §13). Report-only: it fails only
+# (DD 4.1, ARCHITECTURE §13). Report-only: it fails only
 # if a tool fails, never on a number. Results go in BENCHMARKS.md.
 #
 #   ./scripts/bench.sh              # or: make bench-e2e

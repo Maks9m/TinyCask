@@ -89,7 +89,7 @@ func (e *Engine) writeSegmentHints(ctx context.Context) {
 			return
 		}
 		e.writeSegmentHint(ctx, id)
-		e.opts.afterSegmentHint()
+		e.opts.hooks.afterSegmentHint()
 	}
 }
 

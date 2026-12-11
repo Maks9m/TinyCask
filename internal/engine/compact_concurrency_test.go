@@ -55,13 +55,13 @@ func writesDuringMerge(t *testing.T, install func(*Options, func())) {
 // TestCompact_WritesDuringCopyWin (DD 2.5.5): writes made after the copy and
 // before the swap keep their state; the swap skips those keys.
 func TestCompact_WritesDuringCopyWin(t *testing.T) {
-	writesDuringMerge(t, func(o *Options, hook func()) { o.afterCopy = hook })
+	writesDuringMerge(t, func(o *Options, hook func()) { o.hooks.afterCopy = hook })
 }
 
 // TestCompact_WritesAfterSwapWin (DD 2.5.5): writes made after the swap and
 // before the drop land in the new active segment as usual.
 func TestCompact_WritesAfterSwapWin(t *testing.T) {
-	writesDuringMerge(t, func(o *Options, hook func()) { o.afterSwap = hook })
+	writesDuringMerge(t, func(o *Options, hook func()) { o.hooks.afterSwap = hook })
 }
 
 // TestCompact_SecondReturnsRunning (DD 2.5, "one merge at a time"): a
@@ -72,7 +72,7 @@ func TestCompact_SecondReturnsRunning(t *testing.T) {
 	opts := testOptions(limits{})
 	h := buildCompactable(t, fsys, opts)
 	p := newPause(t)
-	opts.afterCopy = p.hook
+	opts.hooks.afterCopy = p.hook
 	e := openTest(t, fsys, opts)
 	t.Cleanup(p.release)
 
@@ -96,7 +96,7 @@ func TestGetDuringCompact_RetriesAfterDrop(t *testing.T) {
 	opts := testOptions(limits{})
 	h := buildCompactable(t, fsys, opts)
 	p := newPause(t)
-	opts.afterLookup = p.hook
+	opts.hooks.afterLookup = p.hook
 	e := openTest(t, fsys, opts)
 	t.Cleanup(p.release)
 	key := numKey(15)
@@ -277,7 +277,7 @@ func TestCompact_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 	opts := testOptions(limits{})
 	h := buildCompactable(t, fsys, opts)
 	p := newPause(t)
-	opts.afterCopy = p.hook
+	opts.hooks.afterCopy = p.hook
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 
@@ -307,7 +307,7 @@ func TestCompact_CloseWaitsForRunningMerge(t *testing.T) {
 	opts := testOptions(limits{})
 	h := buildCompactable(t, fsys, opts)
 	p := newPause(t)
-	opts.afterCopy = p.hook
+	opts.hooks.afterCopy = p.hook
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 
@@ -389,7 +389,7 @@ func TestCompact_SimultaneousCallersRunOneMerge(t *testing.T) {
 	var cur atomic.Pointer[round]
 	var inflight, maxInflight atomic.Int32
 	opts := testOptions(limits{})
-	opts.afterCopy = func() {
+	opts.hooks.afterCopy = func() {
 		r := cur.Load()
 		if n := inflight.Add(1); n > 1 {
 			maxInflight.Store(n)

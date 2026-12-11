@@ -15,8 +15,7 @@ import (
 )
 
 // Merges of a window (DD 2.5.1–2.5.7). The window is named by the test
-// here; DD 2.5.8's selection is tested on its own. Names contain "Window"
-// for the G6b verification command.
+// here; DD 2.5.8's selection is tested on its own.
 
 // forceRoll seals the active segment and starts the next one, so a test
 // controls which records share a file.

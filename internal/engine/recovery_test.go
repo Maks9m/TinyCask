@@ -191,7 +191,7 @@ func TestRecover_TornTailInHighestFileIsTruncated(t *testing.T) {
 // in the middle of the newest segment, with an intact record after it, is not
 // a torn tail (DD 2.4.4). Open fails with ErrCorrupt naming the file and the
 // offset of c, and changes nothing. Cutting there would lose the
-// acknowledged d (midterm bug H1).
+// acknowledged d.
 func TestRecover_DamageInsideHighestFileFailsOpen(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -244,9 +244,8 @@ func TestRecover_MalformedFileNameFailsOpen(t *testing.T) {
 	assert.Equal(t, before, snapshot(t, fsys, testDir))
 }
 
-// TestOpen_SyncsParentOfCreatedDirectory (DD 2.4.1, DD 2.7.2): every Open
-// syncs the parent of each directory on the data directory's path, the
-// ones it created and the ones already there.
+// TestOpen_SyncsParentOfCreatedDirectory (DD 2.4.1, DD 2.7.2): an Open that
+// creates the data directory syncs the parent of each directory it created.
 func TestOpen_SyncsParentOfCreatedDirectory(t *testing.T) {
 	rec := &syncDirRecorder{FS: simfs.New()}
 	e, err := Open(rec, testDir, testOptions(limits{}))
@@ -254,13 +253,21 @@ func TestOpen_SyncsParentOfCreatedDirectory(t *testing.T) {
 	require.NoError(t, e.Close())
 	assert.Equal(t, []string{"/db", "/", testDir}, rec.synced,
 		"parents of /db/data and /db first, then the data directory for the new segment")
+}
 
-	rec.synced = nil
+// DD 2.4.1, DD 2.7.2: an Open of an existing data directory syncs the
+// parents too, since an earlier Open may have created them unsynced.
+func TestOpen_SyncsParentOfExistingDirectory(t *testing.T) {
+	fsys := simfs.New()
+	e, err := Open(fsys, testDir, testOptions(limits{}))
+	require.NoError(t, err)
+	require.NoError(t, e.Close())
+
+	rec := &syncDirRecorder{FS: fsys}
 	e, err = Open(rec, testDir, testOptions(limits{}))
 	require.NoError(t, err)
 	require.NoError(t, e.Close())
-	assert.Equal(t, []string{"/db", "/", testDir}, rec.synced,
-		"existing directories get their parents synced too: an earlier Open may have created them unsynced")
+	assert.Equal(t, []string{"/db", "/", testDir}, rec.synced)
 }
 
 // TestCrash_DirectoryCreatedByFailedOpenIsSynced (DD 2.7.2, found by DD 3.4
@@ -275,8 +282,7 @@ func TestCrash_DirectoryCreatedByFailedOpenIsSynced(t *testing.T) {
 			_, err := Open(fsys, testDir, testOptions(limits{}))
 			require.ErrorIs(t, err, simfs.ErrInjected)
 
-			opts := testOptions(limits{})
-			opts.Sync = SyncAlways
+			opts := testOptions(limits{}, withSync(SyncAlways))
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(t, err)
 			require.NoError(t, e.Put([]byte("k"), []byte("v")))
@@ -326,7 +332,7 @@ func requireOpenCorrupt(tb testing.TB, fsys vfs.FS, file string, offset int64) s
 // before any tick, the engine restarts and serves the key, runs a few ticks,
 // closes cleanly, and then the power fails. The key must survive both loss
 // modes: recovery fsyncs the replayed file before taking writes (DD 2.4.5,
-// DD 2.7.2), or the power loss would drop it (midterm bug H3).
+// DD 2.7.2), or the power loss would drop it.
 func TestCrash_RestartThenPowerLoss(t *testing.T) {
 	losses := []struct {
 		name string
@@ -340,7 +346,7 @@ func TestCrash_RestartThenPowerLoss(t *testing.T) {
 	for _, loss := range losses {
 		t.Run(loss.name, func(t *testing.T) {
 			fsys := simfs.New()
-			opts := testOptions(limits{}) // sync=interval with a ticker that never fires
+			opts := testOptions(limits{}, withSync(SyncInterval)) // a ticker that never fires
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(t, err)
 			h := newHistory()

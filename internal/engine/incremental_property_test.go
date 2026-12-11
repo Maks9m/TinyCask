@@ -3,7 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"math/rand/v2"
 	"testing"
 
@@ -34,8 +34,7 @@ func drawWindowIDs(rt *rapid.T, e *Engine) []uint32 {
 // requireModel requires Get to agree with model for every key the
 // properties use.
 func requireModel(rt *rapid.T, e *Engine, model map[string][]byte) {
-	for i := range propKeys {
-		key := fmt.Sprintf("k%d", i)
+	for _, key := range propKeysOf(e) {
 		got, err := e.Get([]byte(key))
 		if want, live := model[key]; live {
 			require.NoError(rt, err, key)
@@ -73,17 +72,54 @@ func armDrawnCrash(rt *rapid.T, fsys *simfs.SimFS) {
 }
 
 // drawRestart restarts fsys after a crash as a process crash or a power
-// loss (losing all unsynced bytes, or keeping a random prefix of them).
-func drawRestart(rt *rapid.T, fsys *simfs.SimFS) {
+// loss (losing all unsynced bytes, or keeping a random prefix of them), and
+// reports whether it was a power loss.
+func drawRestart(rt *rapid.T, fsys *simfs.SimFS) (powerLoss bool) {
 	switch rapid.IntRange(0, 2).Draw(rt, "restart kind") {
 	case 0:
 		fsys.Restart(simfs.KeepAll)
+		return false
 	case 1:
 		fsys.Restart(simfs.LoseUnsynced)
 	default:
 		seed := rapid.Uint64().Draw(rt, "prefix seed")
 		fsys.Restart(simfs.KeepUnsyncedPrefix(rand.New(rand.NewPCG(seed, seed))))
 	}
+	return true
+}
+
+// matchesModel reports whether Get agrees with model for every key.
+func matchesModel(e *Engine, model map[string][]byte) bool {
+	for _, key := range propKeysOf(e) {
+		got, err := e.Get([]byte(key))
+		want, live := model[key]
+		switch {
+		case live && (err != nil || !bytes.Equal(want, got)):
+			return false
+		case !live && !errors.Is(err, ErrKeyNotFound):
+			return false
+		}
+	}
+	return true
+}
+
+// requirePrefix is the oracle of DD 2.7.1 after a restart: a process crash
+// keeps every acknowledged op; a power loss leaves the model of some prefix
+// of ops no shorter than durable, the ops acknowledged when the last
+// durability point (a roll, a merge's commit, or each op under SyncAlways)
+// was passed. It returns the ops that survived.
+func requirePrefix(rt *rapid.T, e *Engine, ops []propOp, durable int, powerLoss bool) []propOp {
+	if !powerLoss {
+		requireModel(rt, e, replay(ops))
+		return ops
+	}
+	for k := len(ops); k >= durable; k-- {
+		if matchesModel(e, replay(ops[:k])) {
+			return ops[:k]
+		}
+	}
+	require.Failf(rt, "no prefix", "after a power loss the state is no prefix of the %d ops from %d on", len(ops), durable)
+	return nil
 }
 
 // TestProperty_IncrementalAnyWindow is DD 3.4 property 9 (DD 2.5): for a random
@@ -91,22 +127,26 @@ func drawRestart(rt *rapid.T, fsys *simfs.SimFS) {
 // not change Get's answer for any key and no deleted key comes back; the
 // file counters equal a recount from the files; and the same holds after a
 // restart of either kind, and after a crash at a random point of the merge,
-// between the window's deletions included. Writes use SyncAlways, so every
-// acknowledged write survives a power loss and the model stays exact.
+// between the window's deletions included. Every sync policy is drawn, and
+// writes after the merge may be unsynced at a restart: a process crash keeps
+// them all, a power loss leaves a prefix of the history no older than the
+// last durability point (DD 2.7.1).
 func TestProperty_IncrementalAnyWindow(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		tb := rapidTB{TB: t, rt: rt}
 		fsys := simfs.New()
 		opts := propOptions(rt)
-		opts.Sync = SyncAlways
+		opts.Sync = syncPolicyGen().Draw(rt, "sync")
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(rt, err)
 		var ops []propOp
+		durable := 0 // ops[:durable] survive a power loss
 		rounds := rapid.IntRange(1, 4).Draw(rt, "rounds")
 		for round := range rounds {
 			ops = append(ops, drawHistory(rt, e)...)
-			forceRoll(tb, e) // the whole history is sealed and can be in a window
+			forceRoll(tb, e) // the whole history is sealed (synced) and can be in a window
+			durable = len(ops)
 			ids := drawWindowIDs(rt, e)
 			crash := rapid.Bool().Draw(rt, "crash")
 			if crash {
@@ -118,16 +158,24 @@ func TestProperty_IncrementalAnyWindow(t *testing.T) {
 				requireModel(rt, e, replay(ops))
 				checkCounters(tb, fsys, testDir, e)
 				checkLiveSum(tb, e)
+				// Not with a crash armed: a point the merge did not reach
+				// would fire in these writes.
+				if !crash && rapid.Bool().Draw(rt, "writes after the merge") {
+					ops = append(ops, drawHistory(rt, e)...)
+				}
+				if opts.Sync == SyncAlways {
+					durable = len(ops)
+				}
 			}
 			if crash || rapid.Bool().Draw(rt, "restart") {
 				if !fsys.Crashed() {
 					fsys.Crash() // a crash point the merge did not reach: crash after it
 				}
 				require.Error(rt, e.Close())
-				drawRestart(rt, fsys)
+				powerLoss := drawRestart(rt, fsys)
 				e = reopenOnce(tb, fsys, opts)
 				checkCounters(tb, fsys, testDir, e)
-				requireModel(rt, e, replay(ops))
+				ops = requirePrefix(rt, e, ops, durable, powerLoss)
 			}
 		}
 		require.NoError(rt, e.Close())

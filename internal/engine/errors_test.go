@@ -87,7 +87,7 @@ func putCases() []translateCase {
 			fsys.SetQuota(totalFileSize(t, fsys, testDir) + 10)
 			return e, e.Put([]byte("k"), []byte(strings.Repeat("v", 100)))
 		}, ErrNoSpace, false},
-		// Sabotage 16: the store refuses writes, so ErrReadOnly wins (DD 2.3.3.3).
+		// The store refuses writes, so ErrReadOnly wins over ErrNoSpace (DD 2.3.3.3).
 		{"put: no space and a failed truncate", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
 			e := openFor(t, fsys, testOptions(limits{}))
 			fsys.SetQuota(totalFileSize(t, fsys, testDir) + 10)

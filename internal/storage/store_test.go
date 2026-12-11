@@ -424,40 +424,79 @@ func TestStore_SyncActive(t *testing.T) {
 	assert.Equal(t, []string{"sync " + SegmentName(1)}, opsSince(ffs, mark))
 }
 
-func TestStore_CloseSyncsActiveAndClosesEverything(t *testing.T) {
-	t.Parallel()
-	s, ffs, dir, frames := buildSealed(t, 1)
-	f2 := testFrame(t, "last", 40)
-	appendFrame(t, s, f2, 2)
+// closedStore is a Store with sealed segment 1 and active segment 2, whose
+// last frame is last, before Close; mark is the log length before Close.
+type closedStore struct {
+	s      *Store
+	ffs    *simfs.SimFS
+	dir    string
+	frames [][]byte
+	last   []byte
+	mark   int
+}
 
-	mark := len(ffs.Log())
+func newClosedStore(t *testing.T) closedStore {
+	t.Helper()
+	s, ffs, dir, frames := buildSealed(t, 1)
+	last := testFrame(t, "last", 40)
+	appendFrame(t, s, last, 2)
+	c := closedStore{s: s, ffs: ffs, dir: dir, frames: frames, last: last, mark: len(ffs.Log())}
 	require.NoError(t, s.Close())
+	return c
+}
+
+// Close syncs the active segment, then closes every file.
+func TestStore_CloseSyncsActiveThenClosesEveryFile(t *testing.T) {
+	t.Parallel()
+	c := newClosedStore(t)
 	assert.Equal(t, []string{
 		"sync " + SegmentName(2), "close " + SegmentName(1), "close " + SegmentName(2),
-	}, opsSince(ffs, mark))
-	require.NoError(t, s.Close(), "Close is idempotent")
+	}, opsSince(c.ffs, c.mark))
+}
 
-	_, _, err := s.Append(f2)
+func TestStore_CloseIsIdempotent(t *testing.T) {
+	t.Parallel()
+	c := newClosedStore(t)
+	mark := len(c.ffs.Log())
+	require.NoError(t, c.s.Close())
+	assert.Empty(t, opsSince(c.ffs, mark), "a second Close touches no file")
+}
+
+func TestStore_CallsAfterCloseReturnErrStoreClosed(t *testing.T) {
+	t.Parallel()
+	c := newClosedStore(t)
+	_, _, err := c.s.Append(c.last)
 	require.ErrorIs(t, err, ErrStoreClosed)
-	_, err = s.ReadAt(1, 0, int64(len(frames[0])))
+	_, err = c.s.ReadAt(1, 0, int64(len(c.frames[0])))
 	require.ErrorIs(t, err, ErrStoreClosed)
-	require.ErrorIs(t, s.Roll(3), ErrStoreClosed)
-	require.ErrorIs(t, s.CreateActive(3), ErrStoreClosed)
-	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 1}), ErrStoreClosed)
-	require.ErrorIs(t, s.Drop([]uint32{1}), ErrStoreClosed)
-	require.ErrorIs(t, s.SyncActive(), ErrStoreClosed)
-	assert.Zero(t, s.DiskBytes())
-	_, _, ok := s.Active()
+	require.ErrorIs(t, c.s.Roll(3), ErrStoreClosed)
+	require.ErrorIs(t, c.s.CreateActive(3), ErrStoreClosed)
+	require.ErrorIs(t, c.s.Register(FileName{Kind: KindSegment, ID: 1}), ErrStoreClosed)
+	require.ErrorIs(t, c.s.Drop([]uint32{1}), ErrStoreClosed)
+	require.ErrorIs(t, c.s.SyncActive(), ErrStoreClosed)
+}
+
+// A closed Store has no active segment and no bytes on disk to serve, keeps
+// its final file counts, and is not damaged.
+func TestStore_StateAfterClose(t *testing.T) {
+	t.Parallel()
+	c := newClosedStore(t)
+	assert.Zero(t, c.s.DiskBytes())
+	_, _, ok := c.s.Active()
 	assert.False(t, ok)
-	segments, files := s.FileCounts()
+	segments, files := c.s.FileCounts()
 	assert.Equal(t, [2]int{2, 2}, [2]int{segments, files}, "FileCounts keeps the final set")
-	assert.True(t, s.Writable(), "Close is not damage")
+	assert.True(t, c.s.Writable(), "Close is not damage")
+}
 
-	// Everything written is still on disk for the next run.
-	again := NewStore(ffs, dir)
+// Everything written before Close is on disk for the next run.
+func TestStore_CloseKeepsDataForNextRun(t *testing.T) {
+	t.Parallel()
+	c := newClosedStore(t)
+	again := NewStore(c.ffs, c.dir)
 	t.Cleanup(func() { require.NoError(t, again.Close()) })
 	require.NoError(t, again.Register(FileName{Kind: KindSegment, ID: 2}))
-	got, err := again.ReadAt(2, 0, int64(len(f2)))
+	got, err := again.ReadAt(2, 0, int64(len(c.last)))
 	require.NoError(t, err)
-	assert.Equal(t, f2, got)
+	assert.Equal(t, c.last, got)
 }

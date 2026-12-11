@@ -81,7 +81,7 @@ func (e *Engine) syncLoop(ctx context.Context, ticks <-chan time.Time, stop func
 			return
 		case <-ticks:
 			e.syncTick()
-			e.opts.afterTick()
+			e.opts.hooks.afterTick()
 		}
 	}
 }

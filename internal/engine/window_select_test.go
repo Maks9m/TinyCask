@@ -12,8 +12,7 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
-// Window selection and CompactStep (DD 2.5.8). Names contain "Window" or
-// "Incremental" for the G6b verification command.
+// Window selection and CompactStep (DD 2.5.8).
 
 func fc(size, live, tomb int64) fileCounters { return fileCounters{Size: size, Live: live, Tomb: tomb} }
 
@@ -206,7 +205,7 @@ func TestIncremental_PutDuringStepWins(t *testing.T) {
 	opts := testOptions(limits{})
 	var e *Engine
 	paused := false
-	opts.afterCopy = func() {
+	opts.hooks.afterCopy = func() {
 		if !paused {
 			paused = true
 			require.NoError(t, e.Put([]byte("k"), []byte("during")))
@@ -226,7 +225,7 @@ func TestIncremental_PutDuringStepWins(t *testing.T) {
 	h.check(t, e)
 	checkCounters(t, sim, testDir, e)
 	checkLiveSum(t, e)
-	opts.afterCopy = nil
+	opts.hooks.afterCopy = nil
 	reopenBothWays(t, e, sim, opts, h)
 }
 

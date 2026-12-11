@@ -14,8 +14,7 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
-// Store support for the compactor (ARCHITECTURE §5.5). Names contain
-// "Compact" so the G5 verification command's filter can select them.
+// Store support for the compactor (ARCHITECTURE §5.5).
 
 // newCompactStore returns a Store with sealed segments 1 and 2 (one record
 // each) and active segment 4, leaving 3 free for a compaction output.
@@ -115,12 +114,11 @@ func TestStore_CompactOutputRefusesBadIDs(t *testing.T) {
 	require.Error(t, err, "an output must be a compact_ name")
 }
 
-// TestStore_IntervalOutputAboveActive (DD 2.1, Storage item 8): a step does
-// not roll, so its output's ID may exceed the active segment's. The Store
-// accepts it, lists it by interval before the active segment, and the next
-// roll must still go above every ID in the set. A segment above the active
-// one stays refused.
-func TestStore_IntervalOutputAboveActive(t *testing.T) {
+// newStoreWithOutputAboveActive merges segment 2 into compact output
+// [2, 2] with ID 5 while segment 4 is active, as a step that does not roll
+// does (DD 2.1, Storage item 8), and returns the output's name.
+func newStoreWithOutputAboveActive(t *testing.T) (*Store, *simfs.SimFS, string, FileName) {
+	t.Helper()
 	s, fsys, dir := newCompactStore(t)
 	name := CompactFile(Interval{Lo: 2, Hi: 2}, 5) // active segment is 4
 	out, err := s.CreateCompactOutput(name)
@@ -130,19 +128,35 @@ func TestStore_IntervalOutputAboveActive(t *testing.T) {
 	require.NoError(t, out.Commit())
 	require.NoError(t, s.Register(name))
 	require.NoError(t, s.Drop([]uint32{2}))
+	return s, fsys, dir, name
+}
 
+// DD 2.1, Storage item 8: an output whose ID exceeds the active segment's is
+// accepted and listed by its interval, before the active segment, which it
+// does not change.
+func TestStore_IntervalOutputAboveActiveIsListedByInterval(t *testing.T) {
+	s, _, _, name := newStoreWithOutputAboveActive(t)
 	assert.Equal(t, []FileName{{Kind: KindSegment, ID: 1}, name}, s.SealedFiles(),
 		"replay order is by interval: [1, 1] then [2, 2], whatever the IDs")
 	id, _, ok := s.Active()
 	require.True(t, ok)
 	assert.Equal(t, uint32(4), id, "registering an output does not change the active segment")
+}
 
+// DD 2.1, Storage item 8: after such an output, the next roll must still go
+// above every ID in the set.
+func TestStore_RollGoesAboveIntervalOutput(t *testing.T) {
+	s, _, _, name := newStoreWithOutputAboveActive(t)
 	require.ErrorIs(t, s.Roll(5), ErrSegmentOrder, "5 is taken by the output")
 	require.NoError(t, s.Roll(6))
 	assert.Equal(t, []FileName{{Kind: KindSegment, ID: 1}, name, {Kind: KindSegment, ID: 4}}, s.SealedFiles())
+}
 
-	// A segment above the active one would be newer than it: refused before
-	// any file is opened.
+// DD 2.1, Storage item 8: a segment above the active one would be newer
+// than it, so it stays refused, before any file is opened, even when an
+// output above the active segment is registered.
+func TestStore_SegmentAboveActiveRefusedBesideIntervalOutput(t *testing.T) {
+	s, fsys, dir, _ := newStoreWithOutputAboveActive(t)
 	require.ErrorIs(t, s.Register(FileName{Kind: KindSegment, ID: 9}), ErrSegmentOrder)
 	assert.NotContains(t, listDir(t, fsys, dir), SegmentName(9))
 }

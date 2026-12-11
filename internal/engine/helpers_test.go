@@ -55,11 +55,13 @@ func testClock() time.Time { return time.Unix(1_700_000_000, 0) }
 type limits struct{ key, value uint32 }
 
 // testOptions keeps the default SyncInterval policy but with a ticker that
-// never fires, so no test depends on wall-clock time. The segment hint
-// writer (DD 2.2.3) runs only when a test calls writeSegmentHints, so a
-// fault armed by call count hits the call the test means.
-func testOptions(lim limits) Options {
-	return Options{
+// never fires, so no test depends on wall-clock time; the segment size is
+// testSegmentSize. The segment hint writer (DD 2.2.3) runs only when a test
+// calls writeSegmentHints, so a fault armed by call count hits the call the
+// test means. A test whose outcome depends on the sync policy or the
+// segment size passes withSync or withSegmentSize, so the call shows it.
+func testOptions(lim limits, mods ...func(*Options)) Options {
+	opts := Options{
 		MaxSegmentSize:     testSegmentSize,
 		MaxKeySize:         lim.key,
 		MaxValueSize:       lim.value,
@@ -67,6 +69,21 @@ func testOptions(lim limits) Options {
 		newTicker:          silentTicker,
 		manualSegmentHints: true,
 	}
+	for _, mod := range mods {
+		mod(&opts)
+	}
+	return opts
+}
+
+// withSync sets the sync policy (DD 2.7.1). Under SyncInterval the ticker of
+// testOptions never fires, so nothing is synced between rolls and Close.
+func withSync(p SyncPolicy) func(*Options) {
+	return func(o *Options) { o.Sync = p }
+}
+
+// withSegmentSize sets the roll threshold in bytes.
+func withSegmentSize(n int64) func(*Options) {
+	return func(o *Options) { o.MaxSegmentSize = n }
 }
 
 // writeSegmentHints writes the hint of every segment queued so far on the
@@ -331,9 +348,16 @@ func delRec(key string) storage.Record {
 	return storage.Record{Timestamp: uint64(testClock().UnixNano()), Type: storage.TypeDelete, Key: []byte(key)}
 }
 
-// recordSize is the frame size of a PUT of key and value.
+// headerSize is the record header of DD 2.2.1, read from the document, not
+// from storage: CRC32 (4) + Timestamp (8) + Type (1) + KeySize (4) +
+// ValueSize (4). Expected offsets in tests are computed from it, so a wrong
+// formula in the code under test cannot also be the expectation.
+const headerSize = 4 + 8 + 1 + 4 + 4
+
+// recordSize is the frame size of a PUT of key and value (DD 2.2.1:
+// RecordSize = 21 + len(Key) + ValueSize).
 func recordSize(key, value string) int64 {
-	return storage.RecordSize(len(key), uint32(len(value)))
+	return int64(headerSize + len(key) + len(value))
 }
 
 func encodeRecs(tb testing.TB, recs ...storage.Record) []byte {
@@ -553,9 +577,9 @@ func damages(tb testing.TB) []damage {
 		binary.LittleEndian.PutUint32(b, crc32.ChecksumIEEE(b[hdrCRCSize:]))
 		return b
 	}
-	keyAndValue := uint32(len(frame) - storage.HeaderSize)
+	keyAndValue := uint32(len(frame) - headerSize)
 	return []damage{
-		{"cut inside the header", "short header", frame[:storage.HeaderSize-1]},
+		{"cut inside the header", "short header", frame[:headerSize-1]},
 		{"cut inside the value", "short payload", frame[:len(frame)-1]},
 		{"4 GiB value length", "short payload", edit(func(b []byte) {
 			binary.LittleEndian.PutUint32(b[hdrValSizeOff:], math.MaxUint32)

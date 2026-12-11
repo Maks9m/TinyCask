@@ -229,7 +229,7 @@ func TestEngine_RollIsExactAtThreshold(t *testing.T) {
 	e, fsys := openSim(t)
 	// Two records that fill the segment exactly, then one more byte's worth.
 	half := testSegmentSize / 2
-	value := strings.Repeat("v", half-storage.HeaderSize-len("k1"))
+	value := strings.Repeat("v", half-headerSize-len("k1"))
 	require.Equal(t, int64(half), recordSize("k1", value))
 
 	require.NoError(t, e.Put([]byte("k1"), []byte(value)))

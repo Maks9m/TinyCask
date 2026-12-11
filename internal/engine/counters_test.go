@@ -60,8 +60,8 @@ func TestCounters_WriteDuringCompaction(t *testing.T) {
 		name string
 		hook func(o *Options, f func())
 	}{
-		{"after copy", func(o *Options, f func()) { o.afterCopy = f }},
-		{"after swap", func(o *Options, f func()) { o.afterSwap = f }},
+		{"after copy", func(o *Options, f func()) { o.hooks.afterCopy = f }},
+		{"after swap", func(o *Options, f func()) { o.hooks.afterSwap = f }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

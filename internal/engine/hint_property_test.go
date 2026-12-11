@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -18,8 +17,7 @@ import (
 // plus liveBytes.
 func propKeyDir(e *Engine) (map[string]index.Entry, int64) {
 	out := make(map[string]index.Entry)
-	for i := range propKeys {
-		key := fmt.Sprintf("k%d", i)
+	for _, key := range propKeysOf(e) {
 		if entry, ok := e.keydir.Get([]byte(key)); ok {
 			out[key] = entry
 		}
@@ -83,8 +81,7 @@ func checkHintAgainstScan(rt *rapid.T, tb testing.TB, fsys *simfs.SimFS, opts Op
 	e := reopenOnce(tb, fsys, opts)
 	fromHints, liveFromHints := propKeyDir(e)
 	countersFromHints := e.files.snapshot()
-	for i := range propKeys {
-		key := fmt.Sprintf("k%d", i)
+	for _, key := range propKeysOf(e) {
 		got, err := e.Get([]byte(key))
 		if want, live := model[key]; live {
 			require.NoError(rt, err, key)

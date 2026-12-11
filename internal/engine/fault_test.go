@@ -336,8 +336,8 @@ func tearPoints() []struct {
 		name string
 		at   int64
 	}{
-		{"inside the header", storage.HeaderSize / 2},
-		{"right after the header", storage.HeaderSize},
+		{"inside the header", headerSize / 2},
+		{"right after the header", headerSize},
 		{"inside the value", recordSize(tornKey, tornValue) - 10},
 	}
 }
@@ -410,8 +410,7 @@ func TestCrash_PartialWritePowerLoss(t *testing.T) {
 	rng := testRand(t)
 	for _, tp := range tearPoints() {
 		t.Run(tp.name, func(t *testing.T) {
-			opts := testOptions(limits{})
-			opts.Sync = SyncAlways
+			opts := testOptions(limits{}, withSync(SyncAlways))
 			for range attempts {
 				fsys := simfs.New()
 				h, statsBefore := tornPut(t, fsys, opts, tp.at)
@@ -475,8 +474,7 @@ func TestFault_NoSpace(t *testing.T) {
 func TestCrash_PowerLoss(t *testing.T) {
 	t.Run("sync=always keeps every acknowledged write", func(t *testing.T) {
 		fsys := simfs.New()
-		opts := testOptions(limits{})
-		opts.Sync = SyncAlways
+		opts := testOptions(limits{}, withSync(SyncAlways))
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(t, err)
 		h := newHistory()
@@ -495,8 +493,7 @@ func TestCrash_PowerLoss(t *testing.T) {
 
 	t.Run("sync=never recovers a prefix", func(t *testing.T) {
 		fsys := simfs.New()
-		opts := testOptions(limits{})
-		opts.Sync = SyncNever
+		opts := testOptions(limits{}, withSync(SyncNever))
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(t, err)
 		ops := mixedOps()
@@ -583,7 +580,7 @@ func longestMatchingPrefix(ops []op, want map[string]string) int {
 }
 
 // fillValueLen makes one "fill" record take the whole 4 KiB first segment.
-const fillValueLen = testSegmentSize - storage.HeaderSize - len("fill")
+const fillValueLen = testSegmentSize - headerSize - len("fill")
 
 // fillFirstSegment fills segment 1 exactly, so the next Put must roll.
 func fillFirstSegment(tb testing.TB, e *Engine) {

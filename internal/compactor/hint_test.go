@@ -15,8 +15,7 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
-// Hint writing by the merge (DD 2.5.4, ARCHITECTURE §5.5 step 4). Names
-// contain "Hint" for the G6 verification command.
+// Hint writing by the merge (DD 2.5.4, ARCHITECTURE §5.5 step 4).
 
 var errInjected = errors.New("injected fault")
 

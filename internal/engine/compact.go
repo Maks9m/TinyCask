@@ -193,7 +193,7 @@ func (e *Engine) compactLoop(ctx context.Context, ticks <-chan time.Time, stop f
 			return
 		case <-ticks:
 			e.compactCheck(ctx)
-			e.opts.afterCompactCheck()
+			e.opts.hooks.afterCompactCheck()
 		}
 	}
 }

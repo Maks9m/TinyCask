@@ -82,10 +82,14 @@ type Options struct {
 	// (writeSegmentHints), so fault injection by call count stays exact.
 	manualSegmentHints bool
 
-	// Test hooks (ARCHITECTURE §6): each marks one point where another
-	// goroutine may interleave, so a test can pause there. All default to
-	// no-ops.
+	// hooks are the test hooks; the zero value runs none.
+	hooks testHooks
+}
 
+// testHooks are the engine's test hooks (ARCHITECTURE §6): each marks one
+// point where another goroutine may interleave, so a test can pause there.
+// withDefaults turns every nil hook into a no-op.
+type testHooks struct {
 	// afterTick runs after each interval sync; tests wait on it.
 	afterTick func()
 	// afterCompactCheck runs after each check of the compaction trigger,
@@ -184,9 +188,10 @@ func (o Options) withDefaults() (Options, error) {
 	if err != nil {
 		return o, err
 	}
+	h := &o.hooks
 	hooks := []*func(){
-		&o.afterTick, &o.afterCompactCheck, &o.afterEnqueue, &o.afterAppend, &o.afterDeleteCheck,
-		&o.afterLookup, &o.afterCopy, &o.afterSwap, &o.afterSegmentHint,
+		&h.afterTick, &h.afterCompactCheck, &h.afterEnqueue, &h.afterAppend, &h.afterDeleteCheck,
+		&h.afterLookup, &h.afterCopy, &h.afterSwap, &h.afterSegmentHint,
 	}
 	for _, hook := range hooks {
 		if *hook == nil {

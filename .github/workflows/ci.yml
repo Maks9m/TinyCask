@@ -49,6 +49,41 @@ jobs:
           # Keep in step with the locally installed major/minor (golangci-lint --version).
           version: v2.15.0
 
+  # The byte-for-byte comparison with Redis (DD 2.1.1, DD 3.2). The test
+  # skips without redis-server; TINYCASK_REQUIRE_REDIS=1 turns that skip
+  # into a failure, so here it always runs against the pinned version.
+  redis:
+    name: comparison with Redis ${{ matrix.redis }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        redis: ["8.12.2"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Cache redis-server
+        id: cache-redis
+        uses: actions/cache@v4
+        with:
+          path: ~/redis-bin
+          key: redis-server-${{ matrix.redis }}-${{ runner.os }}
+      - name: Build redis-server
+        if: steps.cache-redis.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://download.redis.io/releases/redis-${{ matrix.redis }}.tar.gz" | tar xz
+          make -C "redis-${{ matrix.redis }}" -j"$(nproc)" BUILD_TLS=no
+          mkdir -p ~/redis-bin
+          cp "redis-${{ matrix.redis }}/src/redis-server" ~/redis-bin/
+      - name: Compare with Redis
+        env:
+          TINYCASK_REQUIRE_REDIS: "1"
+        run: |
+          export PATH="$HOME/redis-bin:$PATH"
+          redis-server --version
+          go test -race -count=1 -run 'TestRedis_' -v ./cmd/tinycask/
+
   # The randomized tests again with a seed that changes every day
   # (ARCHITECTURE §13, DD 3.4). The seed is printed; re-run a failure locally
   # with the same -seed / -rapid.seed. rapid also prints a fail file path.
