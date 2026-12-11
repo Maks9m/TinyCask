@@ -9,6 +9,7 @@ Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, deci
 - **Still open:** bug 4 (H4: no `-compact-max-bytes` / idle-timeout flag), bug 5 (H5, H5b: a failed system call is reported as `ErrCorrupt`), sabotages 37, 39, 41 and 45 not caught, 28 caught by a property only in some runs, 21 and 48 only by properties, 40 only as a hang. Core LOC is 2,940 by the DD 4.4 command and about 2,866 by the Professor's count (requirement ≥ 3,000).
 - **Decisions (user, 2026-12-11):** add both missing flags and restore "every parameter has a flag" (DD 2.8); add an 11th engine error `ErrIO` with its own server reply (DD 2.3.3.4); reach ≥ 3,000 core lines with a fourth scope extension, **hint files for sealed segments** (DD v1.4, never padding); the Redis byte-for-byte comparison test skips when `redis-server` is missing and CI installs Redis 8.12 so it always runs there.
 - The old G10 (self-review) is now **G14**. The final grading reruns the whole process with fresh sabotages, so G14 is not optional.
+- **G15 added on 2026-12-11:** the course report (design doc in full plus key code, converted to PDF by you) and the Ukrainian script of the 7-minute video defense. It runs last, so every number in it is final.
 
 ## How to use this file
 
@@ -48,8 +49,9 @@ Restructured on 2026-12-05 after the midterm review (`MIDTERM_FEEDBACK.md`, deci
 | G12 | Deterministic tests for missed sabotages and negative scenarios | early-final §9, §12, §13, §14 | 3.5 | Sabotages 21, 28, 37, 39, 40, 41, 45, 48 each caught every run |
 | G13 | Reference and end-to-end tests, test quality | early-final §7, §9, §10, §11, §16 | 3.5 | Redis comparison in CI; the binary is built and run by a test |
 | G14 | Pre-final self-review (was G10) | midterm priority 5, early-final §17 | 3 | Own sabotage round, matrix, mutation survivors and combinations reviewed |
+| G15 | Course report and video defense | course deliverables | 4 | `REPORT.md` (DD in full + key code) ready to convert to PDF; Ukrainian 7-minute script, dry-run |
 
-Total: about 52 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G6b → G8 → G9 → G10 → G11 → G12 → G13 → G14. G4 can run any time after G3, and G7 any time after G5. G12 and G13 may swap.
+Total: about 56 hours. Critical path: G1 → G2 → G3 → G5 → G6 → G6b → G8 → G9 → G10 → G11 → G12 → G13 → G14 → G15. G4 can run any time after G3, and G7 any time after G5. G12 and G13 may swap.
 
 **Before G1 (5 minutes, by hand):**
 - `brew install cloc`;
@@ -475,7 +477,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Hint|Crash|Fault|Model|Prop' ./internal/... && make bench`
 
 ## G12 — Deterministic tests for missed sabotages and negative scenarios (3.5 h)
-- [x] Done
+- [ ] Done
 - **Branch:** `test/sabotage-gaps`
 - **Goal:** Every sabotage of the report that was missed, caught only by a randomized property, caught only in some runs or caught only as a hang gets one deterministic test, and every "missing" or "partly" cell of the report's negative-scenario table gets a test or a written reason.
 - **Read first:** `EARLY_FINAL_FEEDBACK.md` §9, §12, §13 (real gaps), §14, Appendix B (diffs of sabotages 21, 28, 37, 39, 40, 41, 45, 48), Appendix C (check tests).
@@ -542,6 +544,51 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
   - **E. Claims:** every claim in `README.md`, `BENCHMARKS.md`, DD 3.5/3.6 and ARCHITECTURE §12–§14 checked against a run; DD 3.6 regenerated from the clauses the tests cite; final core LOC reported. You tag the release.
 - **Verification Command:** `make check && test -s SELF_REVIEW.md && make mutate && go test -race -count=5 ./...`
 
+## G15 — Course report and video defense (4 h, the last group)
+- [ ] Done
+- **Branch:** `docs/report-and-defense`
+- **Goal:** The two course deliverables. (1) A written report that you convert to PDF: title page (yours), the full design doc, then the important parts of the implementation. (2) A Ukrainian script for a ~7-minute screen-and-voice video defense that meets the brief below, written to be read aloud. No production code changes.
+- **The brief (course assignment, summarized):** Part 1, about 3 minutes, a demo built around one real input or user story, for a user who is another engineer deciding whether to rely on TinyCask: (1) *what it is*, run as that user would run it; (2) *how it is built*, the main parts and how the example passes through them; (3) *how it is tested*, the one most convincing piece of evidence, shown running. Part 2, 3–4 minutes, "feedback on feedback": pick one idea from a review of the semester, say whether you agree, and show what changed (or argue why not); more than one item is optional. A short retrospective closes the video.
+- **Read first:** `docs/design-doc.md` (final version), `ARCHITECTURE.md` §1–§7, `README.md`, `BENCHMARKS.md`, `MUTATION.md`, `SELF_REVIEW.md`, `MIDTERM_FEEDBACK.md`, `MIDTERM_PLAN.md`, `EARLY_FINAL_FEEDBACK.md` §1, §6, §14, §15, this file's history notes; `docs/guide/index.html` (the interactive explainer, usable on screen).
+- **Files/Packages Touched:** new `REPORT.md` and `DEFENSE.md` (repository root, next to `SELF_REVIEW.md`); new `scripts/check-report.sh`. Nothing under `internal/` or `cmd/`; `docs/` is only read.
+- **Dependencies:** G14 (final numbers, tagged release). Every number in both files comes from the tagged commit.
+- **Parts and Acceptance Criteria:**
+  - **A. Report skeleton (`REPORT.md`, prose in Ukrainian, like the DD):**
+    - Order: title page placeholder (`<!-- TITLE PAGE: added by the author -->`, nothing else) → table of contents → part 1 "Технічне завдання (design document)" → part 2 "Реалізація: ключові фрагменти" → part 3 "Тестування і результати" → repository link, tag and commit hash.
+    - A page break between parts: `<div style="page-break-after: always;"></div>` (works with VS Code "Markdown PDF", Typora and `pandoc` → HTML/PDF). No HTML beyond that, no images that live outside the repo.
+  - **B. The design doc, in full:** part 1 is `docs/design-doc.md` copied **verbatim** between the markers `<!-- DD:BEGIN -->` and `<!-- DD:END -->`. No rewording, no shortening, no "updates"; if the DD is wrong, stop and ask (it is edited only on your request). `check-report.sh` fails if the text between the markers differs from the file by one byte.
+  - **C. Implementation highlights (part 2), enough for a check, not the whole code:**
+    - Opens with one page: the package map (`cmd/tinycask` → `server` → `engine` → `compactor`/`index`/`storage` → `vfs`) as a small text diagram, one sentence per package, and the path of one `SET` and one `GET` through it.
+    - Then 8–10 excerpts, each a contiguous line range of at most 60 lines (a longer function is shown as two ranges, never edited), each preceded by 2–4 Ukrainian sentences: what it does, why it is built this way, which `DD x.y` it implements. Proposed set (Opus may swap one or two, saying why):
+      1. `vfs.FS` (`internal/vfs/vfs.go`): the single I/O seam that lets tests replace the disk with a simulator.
+      2. The v1 record: header layout, encode and CRC check (`internal/storage/record.go`), DD 2.2.1.
+      3. The commit path with group commit (`internal/engine/commit.go`): one writer lock over append and KeyDir update, DD 2.3.1.
+      4. `Get`: KeyDir lookup, one positioned read, CRC check (`internal/engine/engine.go`), DD 2.3.2.
+      5. Recovery: torn tail by the search rule versus damage, and "classify everything before changing anything" (`internal/engine/recovery.go`, `recovery_plan.go`, `internal/storage/classify.go`), DD 2.4.4–2.4.5.
+      6. A merge: `.tmp` → fsync → rename → directory sync, and `compact_<M>` superseding older files (`internal/engine/compact.go`, `internal/compactor`), DD 2.5, DD 2.7.2.
+      7. Window selection for `CompactStep` (`internal/engine/window.go`).
+      8. The segment-hint writer: an owned background goroutine (`internal/engine/segment_hints.go`), DD 2.2.3.
+      9. RESP parsing under limits: never trust a declared length (`internal/server/resp.go`), DD 2.8.2.
+      10. One test that reads like a usage example: the model-based property with crashes and power loss on SimFS (`internal/engine/model_test.go` + `internal/vfs/simfs/crash.go`), DD 3.4.
+    - Each excerpt is preceded by a marker `<!-- code: <path>:<from>-<to> -->` and fenced as ```` ```go ````; `check-report.sh` fails if any excerpt differs from those lines of the file at the current commit.
+  - **D. Testing and results (part 3), one to two pages:** test kinds and counts, coverage per package, mutation score, the self-review sabotage result (from `SELF_REVIEW.md`), fuzz targets, the Redis comparison, benchmark table against DD 4.1 targets, core LOC by the DD 4.4 command. Every figure names the file or command it comes from; nothing is retyped from memory.
+  - **E. `scripts/check-report.sh`:** checks B and C, and the word count of `DEFENSE.md` (part F). Exits non-zero with the first difference. Plain `bash` + `diff`/`sed`/`awk`, no new tools.
+  - **F. Video script (`DEFENSE.md`, Ukrainian):**
+    - **Structure:** a pre-recording checklist (build the binary, empty demo directory, terminal font size, `redis-cli` on the `PATH`, the sabotaged scratch copy prepared in advance, notifications off), a timing table, then one block per segment: `[ЕКРАН]` what is visible, `[КОМАНДА]` the exact command in a code block, and the spoken text as `>` blockquote lines (only these count as speech).
+    - **Timing (≈ 7 min):** intro 0:00–0:20 · what it is 0:20–1:20 · how it is built 1:20–2:20 · how it is tested 2:20–3:20 · feedback on feedback 3:20–6:20 · retrospective and close 6:20–7:00.
+    - **User story:** one engineer, one concrete need, used in all three demo segments. Default: a service that keeps user sessions and must not lose an acknowledged write when the process is killed. Demo: start `tinycask -dir <empty dir> -sync always`, `SET`/`GET` with `redis-cli`, `kill -9` the server, restart, the key is still there; `INFO` and `COMPACT` briefly.
+    - **How it is built:** follow that `SET` and `GET` through server → engine commit path → storage append and fsync → KeyDir, then name compaction, hints and `vfs.FS` in one sentence each. On screen: the part 2 package map or `docs/guide/index.html`.
+    - **How it is tested:** one piece of evidence, not a tour. Default: the model-based property with crash and power loss on SimFS. Run it (the seed is printed), then run the same test against one sabotage from `SELF_REVIEW.md` in the prepared scratch copy and show it fail with a reproducible seed. One sentence of supporting numbers (mutation score, sabotages caught), no more.
+    - **Feedback on feedback:** before writing it, Opus proposes 2–3 candidate items with a one-line argument each, and you pick. Default main item: midterm bug H1 / cluster A (a flipped byte in the newest segment was cut like a torn tail and later records were lost): agree, explain the cause (ARCHITECTURE dropped "at the end" from the DD), show the change (the search rule of DD 2.4.4, `ErrCorrupt`, nothing on disk changes before every file is classified) and run its regression test on screen. Optional second item (≤ 45 s): early-final sabotage 28, a test helper that computed the expected flag itself, and what that taught about test oracles. If you disagreed with any point (`MIDTERM_PLAN.md`), it may replace the second item, with the argument.
+    - **Retrospective (≈ 30 s):** what worked (docs before code, the crash simulator), what you would do differently, one sentence on what you would build next.
+    - **Style, so it is easy to read aloud and easy to listen to:** first person, spoken Ukrainian, sentences of at most about 20 words, one idea per sentence, a spoken transition between segments ("Тепер подивимось, як це влаштовано"). No tables, lists, file paths or code read aloud; say what is on screen instead. Each English term is said once with a short Ukrainian explanation ("компакція — тобто злиття старих файлів"), then used consistently. Numbers rounded and sayable ("близько дев'яноста двох відсотків").
+    - **Length:** 820–980 words of spoken text (calm pace ≈ 130 words per minute), with each segment's word count shown in the timing table. `check-report.sh` checks the total.
+    - **Sources:** a closing "Джерела" section (not read aloud) maps every number and claim in the speech to a file or command at the tagged commit.
+  - **G. Dry run:** Opus runs every `[КОМАНДА]` of `DEFENSE.md` once in order on the tagged commit (in a scratch directory) and pastes the outputs in the final message; any command whose output does not match what the speech says is fixed in the script, not in the code.
+- **Closing chain:** no Go code changes, so skip `fault-test-writer` and `invariant-reviewer`; run `dod-verifier` only.
+- **Verification Command:** `make check && ./scripts/check-report.sh && test -s REPORT.md && test -s DEFENSE.md && git status --short -- internal cmd docs`
+- **After the group (by hand):** add the title page, convert `REPORT.md` to PDF (for example `brew install pandoc`, or VS Code "Markdown PDF"), check that Ukrainian text and code blocks render, rehearse the script once aloud with a timer and trim if over 7:15.
+
 ---
 
 ## Risks and what to cut first
@@ -558,4 +605,4 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 | Core still below 3,000 after G11 | G11 part E count < 3,000 | Stop and ask; never pad code |
 | Time runs short | fewer groups done than planned | Cut in this order: G13 parts D–F, part D of G14, G13 part C |
 
-Never cut: G1, G2, G3, G5 part D, G8 part A, G10, G11, G12 part A, G14 parts A and C. The first five are the project's crash-safety claim; the rest are the open findings of the early-final review and the process the final grading repeats.
+Never cut: G1, G2, G3, G5 part D, G8 part A, G10, G11, G12 part A, G14 parts A and C, G15 parts B, C and F. The first five are the project's crash-safety claim; the next are the open findings of the early-final review and the process the final grading repeats; G15's are the submitted deliverables. If G15 runs short, cut part G (do the dry run yourself while rehearsing) and shorten part D to the figures alone.

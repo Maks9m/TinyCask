@@ -20,7 +20,7 @@ import (
 )
 
 // Hint files end to end (DD 2.2.2, DD 2.4.6, DD 2.5.4; ARCHITECTURE §5.4
-// step 3, §5.5 step 4). Names contain "Hint" for the G6 verification filter.
+// step 3, §5.5 step 4).
 
 // Hint v2 layout offsets, restated from DD 2.2.2 so these tests do not lean
 // on the codec they check.
@@ -438,26 +438,32 @@ func indexOfPrefix(ops []string, prefix string) int {
 // directory makes the engine read-only. Every key reads back, and a reopen
 // (which scans the output when there is no hint) yields the model.
 func TestFault_CompactHint(t *testing.T) {
-	// buildCompactable leaves 25 live records: 25 output writes, then the
-	// hint's single write.
-	const hintWrite = 26
+	// Each call is found in the log of a dry run of the same merge.
+	dry := simfs.New()
+	buildCompactable(t, dry, testOptions(limits{}))
+	dryEngine := openTest(t, dry, testOptions(limits{}))
+	ops := loggedBy(dry, func() { require.NoError(t, dryEngine.Compact(context.Background())) })
+	hintTmp := mergedHintTmpName(mergeOutputID)
+	rename := "rename " + hintTmp + " " + mergedHintName(mergeOutputID)
+
 	cases := []struct {
 		name     string
-		op       simfs.Op
-		n        int
+		call     call
 		partial  int
 		readOnly bool
 	}{
-		{"create", simfs.OpCreate, 3, 0, false},
-		{"write", simfs.OpWrite, hintWrite, 0, false},
-		{"short write", simfs.OpWrite, hintWrite, 40, false},
-		{"close", simfs.OpClose, 2, 0, false},
-		{"rename", simfs.OpRename, 2, 0, false},
-		{"sync", simfs.OpSync, 4, 0, true}, // after the roll's, the active segment's and the output's
-		{"syncdir after rename", simfs.OpSyncDir, 3, 0, true},
+		{"create", call{entry: "create " + hintTmp}, 0, false},
+		{"write", call{entry: "write " + hintTmp}, 0, false},
+		{"short write", call{entry: "write " + hintTmp}, 40, false},
+		{"close", call{entry: "close " + hintTmp}, 0, false},
+		{"rename", call{entry: rename}, 0, false},
+		{"sync", call{entry: "sync " + hintTmp}, 0, true},
+		{"syncdir after rename", call{entry: "syncdir " + filepath.Base(testDir), after: rename}, 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			op, n := ordinal(t, ops, c.call)
+			t.Logf("fails %s call %d", op, n)
 			fsys := simfs.New()
 			opts := testOptions(limits{})
 			h := buildCompactable(t, fsys, opts)
@@ -467,12 +473,12 @@ func TestFault_CompactHint(t *testing.T) {
 			require.NoError(t, err)
 
 			if c.partial > 0 {
-				fsys.FailNthPartial(c.op, c.n, nil, c.partial)
+				fsys.FailNthPartial(op, n, nil, c.partial)
 			} else {
-				fsys.FailNth(c.op, c.n, nil)
+				fsys.FailNth(op, n, nil)
 			}
 			err = e.Compact(context.Background())
-			assert.False(t, fsys.Disarm(c.op), "the fault fired")
+			assert.False(t, fsys.Disarm(op), "the fault fired")
 			names := mustList(t, fsys, testDir)
 			assert.NotContains(t, names, mergedHintTmpName(mergeOutputID), "no .hint.tmp is left behind")
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)

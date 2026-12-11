@@ -48,10 +48,14 @@ type Job struct {
 	// ScanChunkSize is the scanner's read size; <= 0 means the default.
 	ScanChunkSize int
 
-	// Test hooks (ARCHITECTURE §6), nil means none. Exported only because
-	// the engine's tests set them through engine.Options; the engine's own
-	// API has no hooks.
+	// Hooks are the merge's test hooks; the zero value runs none.
+	Hooks Hooks
+}
 
+// Hooks are a merge's test hooks (ARCHITECTURE §6); nil means none. They
+// are exported only because the engine's tests set them through
+// engine.Options; the engine's own API has no hooks.
+type Hooks struct {
 	// AfterCopy runs once every live record is in the .tmp, before Sync.
 	AfterCopy func()
 	// AfterSwap runs after the KeyDir swap, before the inputs are dropped.
@@ -125,7 +129,7 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	hint := &storage.HintWriter{}
 	res, pending, err := copyWindow(ctx, job, out, hint)
 	if err == nil {
-		runHook(job.AfterCopy)
+		runHook(job.Hooks.AfterCopy)
 		if err = ctx.Err(); err != nil {
 			err = fmt.Errorf("compactor: %w", err)
 		}
@@ -160,7 +164,7 @@ func Run(ctx context.Context, job Job) (Result, error) {
 	if res.Swapped, res.SwappedFrom, err = swap(job, pending); err != nil {
 		return res, job.Store.Damage(err)
 	}
-	runHook(job.AfterSwap)
+	runHook(job.Hooks.AfterSwap)
 	if err = job.Store.Drop(job.Inputs); err != nil {
 		return res, fmt.Errorf("compactor: drop inputs: %w", err)
 	}

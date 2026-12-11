@@ -96,26 +96,42 @@ func TestSync_AlwaysFailedSyncMakesReadOnly(t *testing.T) {
 	require.ErrorIs(t, e.Delete([]byte("k")), ErrReadOnly)
 }
 
-// TestSync_NeverSyncsOnlyOnRollAndClose (DD 2.7): under SyncNever appends
-// are fsynced only when a roll seals their segment and at Close.
-func TestSync_NeverSyncsOnlyOnRollAndClose(t *testing.T) {
+// rollUnderSyncNever opens an engine with SyncNever, fills segment 1
+// exactly and puts one more record, which rolls to segment 2.
+func rollUnderSyncNever(t *testing.T) (*Engine, *simfs.SimFS) {
+	t.Helper()
 	fsys := simfs.New()
-	opts := testOptions(limits{})
-	opts.Sync = SyncNever
-	e, err := Open(fsys, testDir, opts)
+	e, err := Open(fsys, testDir, testOptions(limits{}, withSync(SyncNever)))
 	require.NoError(t, err)
+	fillFirstSegment(t, e)
+	require.NoError(t, e.Put([]byte("next"), []byte("v")))
+	require.Equal(t, uint32(2), activeID(t, e), "the Put rolled")
+	return e, fsys
+}
 
+// DD 2.7: under SyncNever an append is not fsynced by itself.
+func TestSync_NeverDoesNotSyncAnAppend(t *testing.T) {
+	fsys := simfs.New()
+	e := openTest(t, fsys, testOptions(limits{}, withSync(SyncNever)))
 	require.NoError(t, e.Put([]byte("first"), []byte("v")))
 	assert.Zero(t, syncedSize(t, fsys, storage.SegmentName(1)), "no fsync before a roll")
+}
 
-	for i := 0; activeID(t, e) == 1; i++ {
-		require.NoError(t, e.Put([]byte(numKey(i)), []byte(strings.Repeat("n", 200))))
-	}
+// DD 2.7, DD 2.7.2: under SyncNever a roll seals a synced segment, and the
+// new active segment is not synced yet.
+func TestSync_NeverSyncsTheSegmentARollSeals(t *testing.T) {
+	e, fsys := rollUnderSyncNever(t)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	seg1, seg2 := storage.SegmentName(1), storage.SegmentName(2)
 	assert.Equal(t, fileSize(t, fsys, testDir, seg1), syncedSize(t, fsys, seg1), "a roll seals a synced segment")
 	assert.Zero(t, syncedSize(t, fsys, seg2), "the new active segment is not synced yet")
+}
 
+// DD 2.7: under SyncNever Close syncs the active segment.
+func TestSync_NeverSyncsTheActiveSegmentAtClose(t *testing.T) {
+	e, fsys := rollUnderSyncNever(t)
 	require.NoError(t, e.Close())
+	seg2 := storage.SegmentName(2)
 	assert.Equal(t, fileSize(t, fsys, testDir, seg2), syncedSize(t, fsys, seg2), "Close syncs the active segment")
 }
 
@@ -198,7 +214,7 @@ func TestSync_IntervalFailedSyncMakesReadOnly(t *testing.T) {
 func TestSync_IntervalBoundsPowerLoss(t *testing.T) {
 	fsys := simfs.New()
 	tk := newManualTicker()
-	opts := testOptions(limits{})
+	opts := testOptions(limits{}, withSync(SyncInterval))
 	tk.install(&opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
@@ -259,7 +275,7 @@ func (m *manualTicker) install(opts *Options) {
 	opts.newTicker = func(time.Duration) (<-chan time.Time, func()) {
 		return m.ticks, func() { m.stopped.Store(true) }
 	}
-	opts.afterTick = func() { m.done <- struct{}{} }
+	opts.hooks.afterTick = func() { m.done <- struct{}{} }
 }
 
 // tick delivers one tick and returns after syncLoop has fully handled it.

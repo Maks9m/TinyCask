@@ -123,7 +123,8 @@ func crashMerges(t *testing.T) []crashMerge {
 func crashPoints(t *testing.T, m crashMerge) []crashPoint {
 	t.Helper()
 	fsys := simfs.New()
-	opts := testOptions(limits{})
+	// Interval with no tick: nothing is synced but what the merge syncs.
+	opts := testOptions(limits{}, withSync(SyncInterval))
 	e, _ := m.setup(t, fsys, opts)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	mark := len(fsys.Log())
@@ -242,7 +243,8 @@ func TestCrash_InterruptedCompaction(t *testing.T) {
 			for _, mode := range restartModes() {
 				t.Run(m.name+"/"+name+"/"+mode.name, func(t *testing.T) {
 					fsys := simfs.New()
-					opts := testOptions(limits{})
+					// The reference run's policy, so its log is this run's.
+					opts := testOptions(limits{}, withSync(SyncInterval))
 					e, h := m.setup(t, fsys, opts)
 
 					if i < len(points) {

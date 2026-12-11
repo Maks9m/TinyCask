@@ -12,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Hint codec tests (DD 2.2.2, DD 2.4.6, ARCHITECTURE §3.2). Names contain
-// "Hint" so the G6 verification command's filter selects them.
+// Hint codec tests (DD 2.2.2, DD 2.4.6, ARCHITECTURE §3.2).
 
 // goldenHintEntries are the entries pinned by testdata/hint_v2.hex: two
 // PUT records and a tombstone tiling the 78-byte

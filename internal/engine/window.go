@@ -98,7 +98,6 @@ func (e *Engine) windowJobLocked(window []storage.FileName, clean bool, output u
 		Inputs:            ids,
 		CleanPredecessors: clean,
 		SyncActive:        e.opts.Sync != SyncAlways,
-		AfterCopy:         e.opts.afterCopy,
-		AfterSwap:         e.opts.afterSwap,
+		Hooks:             compactor.Hooks{AfterCopy: e.opts.hooks.afterCopy, AfterSwap: e.opts.hooks.afterSwap},
 	}
 }

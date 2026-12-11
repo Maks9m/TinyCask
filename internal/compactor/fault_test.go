@@ -83,7 +83,7 @@ func TestFault_CompactorFailures(t *testing.T) {
 func TestFault_CompactorStoreDamagedDuringCopy(t *testing.T) {
 	f, job := hintFixture(t)
 	before, _ := f.kd.Get([]byte("a"))
-	job.AfterCopy = func() { require.Error(t, f.store.Damage(errInjected)) }
+	job.Hooks.AfterCopy = func() { require.Error(t, f.store.Damage(errInjected)) }
 	res, err := Run(context.Background(), job)
 	require.ErrorIs(t, err, storage.ErrStoreDamaged)
 	assert.False(t, res.Committed)
@@ -119,7 +119,7 @@ func TestCompactor_CanceledMidMerge(t *testing.T) {
 			if where == "scan" {
 				job.Index = cancelingIndex{KeyDir: f.kd, cancel: cancel}
 			} else {
-				job.AfterCopy = cancel
+				job.Hooks.AfterCopy = cancel
 			}
 			res, err := Run(ctx, job)
 			require.ErrorIs(t, err, context.Canceled)

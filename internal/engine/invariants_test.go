@@ -39,7 +39,7 @@ type checkerRecord struct {
 // the checker does not depend on what it checks (DD 3.4, "Додатково" 3).
 // ok is false if no whole valid record starts at off.
 func checkerDecode(buf []byte, off int) (rec checkerRecord, ok bool) {
-	const header = 4 + 8 + 1 + 4 + 4 // CRC, timestamp, type, key size, value size
+	const header = headerSize // CRC, timestamp, type, key size, value size
 	if off < 0 || len(buf)-off < header {
 		return checkerRecord{}, false
 	}
@@ -66,6 +66,23 @@ func checkerDecode(buf []byte, off int) (rec checkerRecord, ok bool) {
 		valueSize: valueSize,
 		size:      int(size),
 	}, true
+}
+
+// The checker's own offset arithmetic, written from DD 2.2.1 rather than
+// taken from storage, so a wrong formula shared by the code and the checker
+// cannot pass: the value starts after the header and the key, and
+// RecordSize = 21 + len(Key) + ValueSize.
+
+func checkerValueOffset(recordOffset int64, keyLen int) int64 {
+	return recordOffset + headerSize + int64(keyLen)
+}
+
+func checkerRecordOffset(valueOffset int64, keyLen int) int64 {
+	return valueOffset - headerSize - int64(keyLen)
+}
+
+func checkerRecordSize(keyLen int, valueSize uint32) int64 {
+	return headerSize + int64(keyLen) + int64(valueSize)
 }
 
 // checkInvariants re-reads dir independently and checks e against it:
@@ -97,7 +114,7 @@ func checkInvariants(tb testing.TB, fsys vfs.FS, dir string, e *Engine) {
 			continue
 		}
 		liveKeys++
-		liveBytes += storage.RecordSize(len(key), rec.valueSize)
+		liveBytes += checkerRecordSize(len(key), rec.valueSize)
 		if !assert.True(tb, ok, "key %q: last record is a PUT but KeyDir lacks it", key) {
 			continue
 		}
@@ -198,7 +215,7 @@ func checkCounters(tb testing.TB, fsys vfs.FS, dir string, e *Engine) {
 	for key, rec := range last {
 		if rec.typ == storage.TypePut {
 			c := want[rec.fileID]
-			c.Live += storage.RecordSize(len(key), rec.valueSize)
+			c.Live += checkerRecordSize(len(key), rec.valueSize)
 			want[rec.fileID] = c
 		}
 	}
@@ -225,7 +242,7 @@ func scanInto(tb testing.TB, fsys vfs.FS, dir string, name storage.FileName, las
 		last[string(rec.key)] = logRecord{
 			typ:         rec.typ,
 			fileID:      name.ID,
-			valueOffset: storage.ValueOffset(int64(off), len(rec.key)),
+			valueOffset: checkerValueOffset(int64(off), len(rec.key)),
 			valueSize:   rec.valueSize,
 		}
 		off += rec.size
@@ -238,8 +255,8 @@ func scanInto(tb testing.TB, fsys vfs.FS, dir string, name storage.FileName, las
 func readBack(tb testing.TB, fsys vfs.FS, dir, key string, fileID uint32, valueOffset int64, valueSize uint32) {
 	tb.Helper()
 	data := readFile(tb, fsys, filepath.Join(dir, fileNameByID(tb, fsys, dir, fileID)))
-	off := storage.RecordOffset(valueOffset, len(key))
-	size := storage.RecordSize(len(key), valueSize)
+	off := checkerRecordOffset(valueOffset, len(key))
+	size := checkerRecordSize(len(key), valueSize)
 	if !assert.True(tb, off >= 0 && off+size <= int64(len(data)), "key %q: entry points outside the file", key) {
 		return
 	}
@@ -334,6 +351,24 @@ func checkSynced(tb testing.TB, sim *simfs.SimFS, fsys vfs.FS, dir string) {
 		require.NoError(tb, err)
 		assert.Equal(tb, fileSize(tb, fsys, dir, base), synced, "%s: synced size after Open", base)
 	}
+}
+
+// DD 2.2.1: the checker's offsets are the document's, by hand: a record at
+// offset 100 with a 3-byte key and a 5-byte value has its value at
+// 100 + 21 + 3 and is 21 + 3 + 5 bytes long. The production helpers, a
+// second reading of the same layout, agree.
+func TestInvariants_OffsetsFollowTheRecordLayout(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, 21, headerSize)
+	assert.Equal(t, int64(124), checkerValueOffset(100, 3))
+	assert.Equal(t, int64(100), checkerRecordOffset(124, 3))
+	assert.Equal(t, int64(29), checkerRecordSize(3, 5))
+	assert.Equal(t, int64(29), recordSize("abc", "vvvvv"))
+
+	assert.Equal(t, storage.HeaderSize, headerSize)
+	assert.Equal(t, storage.ValueOffset(100, 3), checkerValueOffset(100, 3))
+	assert.Equal(t, storage.RecordOffset(124, 3), checkerRecordOffset(124, 3))
+	assert.Equal(t, storage.RecordSize(3, 5), checkerRecordSize(3, 5))
 }
 
 func TestInvariants_DetectsMismatch(t *testing.T) {

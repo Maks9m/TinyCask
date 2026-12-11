@@ -46,7 +46,7 @@ func (e *Engine) commit(r *request) error {
 	e.queue = append(e.queue, r)
 	leader := len(e.queue) == 1
 	e.queueMu.Unlock()
-	e.opts.afterEnqueue()
+	e.opts.hooks.afterEnqueue()
 
 	if !leader && !<-r.wake {
 		return r.err
@@ -123,7 +123,7 @@ func (e *Engine) runBatchLocked(batch []*request) {
 				r.cause = ErrKeyNotFound
 				continue
 			}
-			e.opts.afterDeleteCheck()
+			e.opts.hooks.afterDeleteCheck()
 		}
 		if r.cause = e.appendLocked(r); r.cause != nil {
 			if damage == nil && !e.store.Writable() {
@@ -131,7 +131,7 @@ func (e *Engine) runBatchLocked(batch []*request) {
 			}
 			continue
 		}
-		e.opts.afterAppend()
+		e.opts.hooks.afterAppend()
 		overlay[string(r.key)] = r.op == storage.TypePut
 		written = append(written, r)
 	}

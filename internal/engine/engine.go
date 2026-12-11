@@ -182,7 +182,7 @@ func (e *Engine) Get(key []byte) ([]byte, error) {
 		if !ok {
 			return nil, ErrKeyNotFound
 		}
-		e.opts.afterLookup()
+		e.opts.hooks.afterLookup()
 		value, err := e.readValue(key, entry)
 		if errors.Is(err, storage.ErrFileNotFound) {
 			// A compaction dropped the file after the lookup: look up again.

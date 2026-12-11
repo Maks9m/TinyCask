@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"encoding/binary"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,9 +16,35 @@ import (
 // case is replayed before new ones on the next run. Re-run one with
 // -rapid.seed=<seed> or -rapid.failfile=<file>, as the failure message says.
 
+// genValueSizes are the value sizes genValue draws as classes: empty, one
+// byte, around the one-byte length boundary 255/256, a page and 64 KiB, so
+// a log of a few records can outgrow one default read chunk
+// (DefaultScanChunkSize).
+func genValueSizes() []int { return []int{0, 1, 100, 255, 256, 4096, 65536} }
+
+// genValue draws a value: a size class of genValueSizes or a random size up
+// to testMaxValueSize, with bytes from a drawn seed, so a 64 KiB value
+// costs one draw, not 65,536.
+func genValue() *rapid.Generator[[]byte] {
+	return rapid.Custom(func(t *rapid.T) []byte {
+		sizes := genValueSizes()
+		n := rapid.IntRange(0, testMaxValueSize).Draw(t, "value size")
+		if class := rapid.IntRange(0, len(sizes)).Draw(t, "value size class"); class < len(sizes) {
+			n = sizes[class]
+		}
+		seed := rapid.Uint64().Draw(t, "value seed")
+		rng := rand.New(rand.NewPCG(seed, seed))
+		v := make([]byte, n)
+		for i := range v {
+			v[i] = byte(rng.Uint32())
+		}
+		return v
+	})
+}
+
 // genRecord draws a valid record: 1..testMaxKeySize key bytes and, for a PUT,
-// 0..testMaxValueSize value bytes. These bound the generator only; the
-// format has no size limits (DD 2.2.1).
+// a value of genValue. These bound the generator only; the format has no
+// size limits (DD 2.2.1).
 func genRecord() *rapid.Generator[Record] {
 	return rapid.Custom(func(t *rapid.T) Record {
 		rec := Record{
@@ -27,7 +54,7 @@ func genRecord() *rapid.Generator[Record] {
 		}
 		if rapid.Bool().Draw(t, "put") {
 			rec.Type = TypePut
-			rec.Value = rapid.SliceOfN(rapid.Byte(), 0, testMaxValueSize).Draw(t, "value")
+			rec.Value = genValue().Draw(t, "value")
 		}
 		return rec
 	})
@@ -143,6 +170,34 @@ func drawDamagedLog(t *rapid.T) damagedLog {
 		d.file = append(d.file, garbage...)
 	}
 	return d
+}
+
+// The generators reach what they are meant to: in 1,000 draws, every value
+// size class appears, and so do logs longer than one default read chunk
+// (DD 3.4: a property is only as strong as its inputs).
+func TestProperty_GeneratorReach(t *testing.T) {
+	t.Parallel()
+	const examples = 1000
+	sizes := map[int]bool{}
+	values := genValue()
+	for i := range examples {
+		sizes[len(values.Example(i))] = true
+	}
+	for _, n := range genValueSizes() {
+		assert.True(t, sizes[n], "value size %d never drawn", n)
+	}
+
+	logs := rapid.Custom(drawDamagedLog)
+	long, longest := 0, 0
+	for i := range examples {
+		n := len(logs.Example(i).file)
+		longest = max(longest, n)
+		if n > DefaultScanChunkSize {
+			long++
+		}
+	}
+	assert.Greater(t, long, examples/20,
+		"logs longer than one %d-byte read chunk are common (longest %d)", DefaultScanChunkSize, longest)
 }
 
 // TestProperty_DamagedLogReading is DD 3.4 property 6: for a log with at most

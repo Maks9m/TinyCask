@@ -14,8 +14,7 @@ import (
 )
 
 // Unit tests of the merge on a bare Store and KeyDir; the engine's tests
-// cover Compact end to end. Names contain "Compact" for the G5
-// verification command.
+// cover Compact end to end.
 
 const testDir = "/data"
 
@@ -158,7 +157,7 @@ func TestCompactor_IncrementalPutDuringStepBelowOutputWins(t *testing.T) {
 		Inputs:   []uint32{1},
 	}
 	var during index.Entry
-	job.AfterCopy = func() { during = f.put("k", "v2") }
+	job.Hooks.AfterCopy = func() { during = f.put("k", "v2") }
 
 	res, err := Run(context.Background(), job)
 	require.NoError(t, err)
@@ -250,12 +249,12 @@ func TestCompactor_HooksRunAtTheirSteps(t *testing.T) {
 	f.put("k", "v")
 	job := f.job()
 	var order []string
-	job.AfterCopy = func() {
+	job.Hooks.AfterCopy = func() {
 		order = append(order, "copy")
 		e, _ := f.kd.Get([]byte("k"))
 		assert.Equal(t, uint32(1), e.FileID, "not swapped yet")
 	}
-	job.AfterSwap = func() {
+	job.Hooks.AfterSwap = func() {
 		order = append(order, "swap")
 		e, _ := f.kd.Get([]byte("k"))
 		assert.Equal(t, job.Output, e.FileID, "swapped")

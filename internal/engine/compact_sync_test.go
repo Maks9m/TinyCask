@@ -31,10 +31,10 @@ func TestCrash_CompactWriteDuringCopyThenPowerLoss(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
-			opts := testOptions(limits{})
+			opts := testOptions(limits{}, withSync(SyncInterval)) // no tick: nothing synced before the merge
 			h := buildCompactable(t, fsys, opts)
 			var e *Engine
-			opts.afterCopy = func() {
+			opts.hooks.afterCopy = func() {
 				h.put(t, e, "key-00", "during-copy-"+strings.Repeat("n", 40))
 				h.del(t, e, "key-10")
 				for i := range tc.extra {
@@ -54,7 +54,7 @@ func TestCrash_CompactWriteDuringCopyThenPowerLoss(t *testing.T) {
 			require.Error(t, e.Close())
 			fsys.Restart(simfs.LoseUnsynced)
 
-			opts.afterCopy = nil
+			opts.hooks.afterCopy = nil
 			e = reopen(t, fsys, fsys, testDir, opts)
 			h.check(t, e)
 		})

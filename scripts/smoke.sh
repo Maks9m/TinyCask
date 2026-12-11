@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test of the tinycask binary with the stock redis-cli and
-# redis-benchmark (ROADMAP G7 part D; DD 2.1, ARCHITECTURE §9, §12).
+# redis-benchmark (DD 2.1, ARCHITECTURE §9, §12).
 #
 #   ./scripts/smoke.sh              # or: make smoke
 #   SMOKE_PORT=6400 ./scripts/smoke.sh

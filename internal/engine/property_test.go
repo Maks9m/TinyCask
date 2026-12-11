@@ -64,23 +64,38 @@ func replay(ops []propOp) map[string][]byte {
 	return m
 }
 
-// drawHistory runs 1..40 random PUTs and DELETEs on e (values up to 100
-// bytes) and returns the acknowledged ones in order.
-// A DELETE is drawn only for a live key, so every op writes one record.
+// drawHistory runs 1..40 random PUTs and DELETEs on e over the keys of
+// propKeyNames, with values from propValue, and returns the acknowledged
+// ones in order. A DELETE is drawn only for a live key, so every
+// acknowledged op writes one record. A PUT above e's key or value limit is
+// refused with its error and writes nothing (DD 2.8.2). At least one op is
+// acknowledged.
 func drawHistory(t *rapid.T, e *Engine) []propOp {
 	n := rapid.IntRange(1, 40).Draw(t, "ops")
+	keys := propKeyNames(e.opts.MaxKeySize)
 	var ops []propOp
 	for range n {
-		model := replay(ops)
-		key := fmt.Sprintf("k%d", rapid.IntRange(0, propKeys-1).Draw(t, "key"))
-		if _, live := model[key]; live && rapid.Bool().Draw(t, "delete") {
+		key := keys[rapid.IntRange(0, propKeys-1).Draw(t, "key")]
+		if _, live := replay(ops)[key]; live && rapid.Bool().Draw(t, "delete") {
 			require.NoError(t, e.Delete([]byte(key)))
 			ops = append(ops, propOp{key: key, del: true})
 			continue
 		}
-		value := rapid.SliceOfN(rapid.Byte(), 0, 100).Draw(t, "value")
-		require.NoError(t, e.Put([]byte(key), value))
-		ops = append(ops, propOp{key: key, value: value})
+		value := propValue(t, e.opts.MaxValueSize)
+		err := e.Put([]byte(key), value)
+		switch {
+		case len(key) > int(e.opts.MaxKeySize):
+			require.ErrorIs(t, err, ErrKeyTooLarge)
+		case len(value) > int(e.opts.MaxValueSize):
+			require.ErrorIs(t, err, ErrValueTooLarge)
+		default:
+			require.NoError(t, err)
+			ops = append(ops, propOp{key: key, value: value})
+		}
+	}
+	if len(ops) == 0 { // every Put was refused: write one that fits
+		require.NoError(t, e.Put([]byte(keys[0]), []byte("closing")))
+		ops = append(ops, propOp{key: keys[0], value: []byte("closing")})
 	}
 	return ops
 }
@@ -133,13 +148,17 @@ func drawDamage(t *rapid.T, tb testing.TB, fsys vfs.FS) damageTarget {
 	return damageTarget{file: s.file, off: s.start + drawIndex(t, s.end-s.start, "damaged byte")}
 }
 
-// propOptions are test options with a drawn segment size, so a history of a
-// few dozen small records spans several segments.
+// propOptions are test options with drawn key and value limits
+// (propLimits) and a drawn segment size, so a history of a few dozen
+// records spans several segments; a record larger than a segment gets one
+// of its own.
 func propOptions(t *rapid.T) Options {
-	opts := testOptions(limits{})
-	opts.MaxSegmentSize = rapid.Int64Range(64, 1024).Draw(t, "segment size")
-	return opts
+	return testOptions(propLimits().Draw(t, "limits"),
+		withSegmentSize(rapid.Int64Range(64, 1024).Draw(t, "segment size")))
 }
+
+// propKeysOf are the keys drawHistory draws from on e.
+func propKeysOf(e *Engine) []string { return propKeyNames(e.opts.MaxKeySize) }
 
 // TestProperty_GetNeverReturnsForeignBytes is DD 3.4 property 2: after any
 // byte of any data file changes, Get returns the model's value or ErrCorrupt
@@ -157,8 +176,7 @@ func TestProperty_GetNeverReturnsForeignBytes(t *testing.T) {
 		d := drawDamage(rt, tb, fsys)
 		flipByte(tb, fsys, testDir, d.file, d.off)
 
-		for i := range propKeys {
-			key := fmt.Sprintf("k%d", i)
+		for _, key := range propKeysOf(e) {
 			got, err := e.Get([]byte(key))
 			want, live := model[key]
 			switch {
@@ -210,8 +228,7 @@ func TestProperty_RecoveryDecidesByDamageLocation(t *testing.T) {
 		e2 := reopen(tb, fsys, fsys, testDir, opts)
 		assert.Equal(rt, lastRecord, fileSize(tb, fsys, testDir, newest), "%s: exactly the last record is cut", where)
 		model := replay(ops[:len(ops)-1])
-		for i := range propKeys {
-			key := fmt.Sprintf("k%d", i)
+		for _, key := range propKeysOf(e2) {
 			got, err := e2.Get([]byte(key))
 			if want, live := model[key]; live {
 				require.NoError(rt, err, where)

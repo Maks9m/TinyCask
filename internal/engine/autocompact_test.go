@@ -18,8 +18,7 @@ import (
 )
 
 // The automatic compaction trigger (DD 2.5 "Умова запуску", DD 2.8;
-// ARCHITECTURE §5.5 "Trigger", §12). Names contain "AutoCompact" for the
-// G6 verification filter. The buildCompactable fixture has a garbage ratio
+// ARCHITECTURE §5.5 "Trigger", §12). The buildCompactable fixture has a garbage ratio
 // of about 0.38, so these ratios sit on either side of it.
 const (
 	ratioBelowFixture = 0.5
@@ -85,7 +84,7 @@ func (c *compactTicker) install(opts *Options, ratio float64, minBytes int64) {
 		c.started.Add(1)
 		return c.ticks, func() { c.stopped.Store(true) }
 	}
-	opts.afterCompactCheck = func() { c.done <- struct{}{} }
+	opts.hooks.afterCompactCheck = func() { c.done <- struct{}{} }
 }
 
 // tick delivers one tick and returns once the check, and any merge it
@@ -183,7 +182,7 @@ func TestAutoCompact_DisabledByZeroInterval(t *testing.T) {
 func pauseFirstCopy(opts *Options) (entered, release chan struct{}) {
 	entered, release = make(chan struct{}), make(chan struct{})
 	var once atomic.Bool
-	opts.afterCopy = func() {
+	opts.hooks.afterCopy = func() {
 		if once.CompareAndSwap(false, true) {
 			close(entered)
 			<-release
@@ -289,7 +288,7 @@ func TestAutoCompact_CloseWaitsForTrigger(t *testing.T) {
 	ticker := newCompactTicker()
 	ticker.install(&opts, ratioAboveFixture, 1)
 	entered, release := pauseFirstCopy(&opts)
-	opts.afterCompactCheck = func() {} // Close must not wait for a reader of done
+	opts.hooks.afterCompactCheck = func() {} // Close must not wait for a reader of done
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
 
@@ -385,27 +384,61 @@ func TestAutoCompact_Defaults(t *testing.T) {
 	assert.Equal(t, 10*time.Second, DefaultCompactInterval)
 }
 
-// TestStats_CompactionsCount: Stats counts the merges that completed in
-// this run; a failed one does not count, and a reopen starts from zero.
-func TestStats_CompactionsCount(t *testing.T) {
+// compactSucceedFailSucceed opens the buildCompactable fixture and runs a
+// merge that completes, one whose .tmp cannot be written, and one more that
+// completes. It returns the engine, still open, and the history.
+func compactSucceedFailSucceed(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history) {
+	t.Helper()
+	h := buildCompactable(t, fsys, opts)
+	e, err := Open(fsys, testDir, opts)
+	require.NoError(t, err)
+	require.Zero(t, e.Stats().Compactions)
+
+	ops := loggedBy(fsys, func() { require.NoError(t, e.Compact(context.Background())) })
+	op, n := ordinal(t, ops, call{entry: "write compact_*"}) // the first write of the .tmp
+	fsys.FailNth(op, n, nil)
+	require.Error(t, e.Compact(context.Background()))
+	require.NoError(t, e.Compact(context.Background()))
+	return e, h
+}
+
+// Stats counts the merges that completed in this run; a failed one does
+// not count, and Close keeps the final value.
+func TestStats_CompactionsCountsCompletedMerges(t *testing.T) {
+	fsys := simfs.New()
+	e, _ := compactSucceedFailSucceed(t, fsys, testOptions(limits{}))
+	assert.Equal(t, uint64(2), e.Stats().Compactions)
+	require.NoError(t, e.Close())
+	assert.Equal(t, uint64(2), e.Stats().Compactions, "final value after Close")
+}
+
+// The count is of this run: a reopen starts from zero.
+func TestStats_CompactionsStartAtZeroAfterReopen(t *testing.T) {
+	fsys := simfs.New()
+	opts := testOptions(limits{})
+	e, h := compactSucceedFailSucceed(t, fsys, opts)
+	require.NoError(t, e.Close())
+	e = reopen(t, fsys, fsys, testDir, opts)
+	assert.Zero(t, e.Stats().Compactions)
+	h.check(t, e)
+}
+
+// DD 2.4.2: a merge that crashes with its .tmp written but not renamed
+// leaves the .tmp on disk, and recovery removes it.
+func TestCrash_RecoveryRemovesTmpOfInterruptedMerge(t *testing.T) {
 	fsys := simfs.New()
 	opts := testOptions(limits{})
 	h := buildCompactable(t, fsys, opts)
 	e, err := Open(fsys, testDir, opts)
 	require.NoError(t, err)
-	assert.Zero(t, e.Stats().Compactions)
-
-	require.NoError(t, e.Compact(context.Background()))
-	fsys.FailNth(simfs.OpCreate, 2, nil) // the .tmp
+	fsys.OnNext(simfs.OpRename, func(string) { fsys.Crash() }) // the .tmp's rename
 	require.Error(t, e.Compact(context.Background()))
-	require.NoError(t, e.Compact(context.Background()))
-	assert.Equal(t, uint64(2), e.Stats().Compactions)
-	require.NoError(t, e.Close())
-	assert.Equal(t, uint64(2), e.Stats().Compactions, "final value after Close")
+	require.Error(t, e.Close(), "every handle died in the crash")
+	fsys.Restart(simfs.KeepAll)
 
+	isTmp := func(k storage.FileKind) bool { return k == storage.KindCompactTmp }
+	require.NotEmpty(t, filesOfKind(t, fsys, testDir, isTmp), "the crash left the .tmp")
 	e = reopen(t, fsys, fsys, testDir, opts)
-	assert.Zero(t, e.Stats().Compactions)
 	h.check(t, e)
-	assert.Empty(t, filesOfKind(t, fsys, testDir, func(k storage.FileKind) bool { return k == storage.KindCompactTmp }),
-		"the failed merge left no .tmp after recovery")
+	assert.Empty(t, filesOfKind(t, fsys, testDir, isTmp), "recovery removed the .tmp")
 }

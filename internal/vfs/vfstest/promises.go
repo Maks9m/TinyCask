@@ -11,7 +11,19 @@ import (
 
 // The halves of the four vfs.FS promises that both implementations can show
 // without a crash. The crash halves (what a power loss undoes) are SimFS
-// unit tests, since OSFS cannot be power-cycled in a test.
+// unit tests, since OSFS cannot be power-cycled in a test, so nothing here
+// holds SimFS's crash model to a real file system.
+//
+// What SimFS does not model, so no test on it can show the engine copes:
+//   - garbage after a power loss: a real file system may leave zeroed or
+//     stale blocks in the unsynced part of a file, or extend it with them;
+//     SimFS keeps either none or a prefix of the bytes written. Recovery
+//     classifies such bytes like any other damage (DD 2.4.4), which its
+//     tests reach by writing the bytes themselves;
+//   - data lost after a failed fsync: a real kernel may drop the dirty pages
+//     of a failed fsync, so a later fsync succeeds without them; SimFS keeps
+//     them. The engine never retries an fsync (DD 2.7.3) and refuses writes
+//     instead, so it does not rely on either behavior.
 
 // testPromiseTruncateUndoesWrite (promise 1): the caller's remedy for a
 // partial write works. Truncating back to the old size removes the appended

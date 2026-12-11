@@ -127,6 +127,8 @@ func TestProperty_SameKeyWriters(t *testing.T) {
 		tb := rapidTB{TB: t, rt: rt}
 		fsys := simfs.New()
 		opts := propOptions(rt)
+		// The writers' keys and values are drawn below for the default limits.
+		opts.MaxKeySize, opts.MaxValueSize = DefaultMaxKeySize, DefaultMaxValueSize
 		opts.Sync = SyncPolicy(rapid.IntRange(0, int(SyncNever)).Draw(rt, "sync"))
 		e, err := Open(fsys, testDir, opts)
 		require.NoError(rt, err)

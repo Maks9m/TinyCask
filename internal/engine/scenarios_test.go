@@ -14,7 +14,7 @@ import (
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
 )
 
-// TestEngine_GetDetectsBitRotInValue (DD 2.3.2.4; catches sabotage 15): a
+// TestEngine_GetDetectsBitRotInValue (DD 2.3.2.4): a
 // flipped byte inside a stored value fails the CRC on every read.
 func TestEngine_GetDetectsBitRotInValue(t *testing.T) {
 	e, fsys := openSim(t)
@@ -217,8 +217,8 @@ func TestEngine_StatsCountsFiles(t *testing.T) {
 	assert.Equal(t, st.DataFiles, e.Stats().DataFiles)
 }
 
-// TestEngine_SameKeyWritersMatchLog (DD 2.3.1.5, DD 3.2; catches sabotage 12 in most
-// runs, as a backstop to TestHook_AfterAppendSameKeyPuts): writers walk the
+// TestEngine_SameKeyWritersMatchLog (DD 2.3.1.5, DD 3.2; a randomized
+// backstop to TestHook_AfterAppendSameKeyPuts): writers walk the
 // same keys in step, so the writes of every key race. KeyDir must point at
 // each key's last record in the log, and a restart must give the same state.
 func TestEngine_SameKeyWritersMatchLog(t *testing.T) {

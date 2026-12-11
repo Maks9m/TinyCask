@@ -340,7 +340,7 @@ func TestSegmentHint_BackgroundWriterNeverBlocksWrites(t *testing.T) {
 	opts := testOptions(limits{})
 	opts.manualSegmentHints = false
 	tried := make(chan struct{}, 8)
-	opts.afterSegmentHint = func() { tried <- struct{}{} }
+	opts.hooks.afterSegmentHint = func() { tried <- struct{}{} }
 	e := openTest(t, sim, opts)
 
 	inWriter, release := make(chan struct{}), make(chan struct{})
@@ -399,7 +399,7 @@ func TestSegmentHint_OnOSFS(t *testing.T) {
 	opts := testOptions(limits{})
 	opts.manualSegmentHints = false
 	tried := make(chan struct{}, 64)
-	opts.afterSegmentHint = func() { tried <- struct{}{} }
+	opts.hooks.afterSegmentHint = func() { tried <- struct{}{} }
 	e, err := Open(fsys, dir, opts)
 	require.NoError(t, err)
 	h := newHistory()
