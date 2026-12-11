@@ -545,7 +545,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && test -s SELF_REVIEW.md && make mutate && go test -race -count=5 ./...`
 
 ## G15 — Course report and video defense (4 h, the last group)
-- [ ] Done
+- [x] Done
 - **Branch:** `docs/report-and-defense`
 - **Goal:** The two course deliverables. (1) A written report that you convert to PDF: title page (yours), the full design doc, then the important parts of the implementation. (2) A Ukrainian script for a ~7-minute screen-and-voice video defense that meets the brief below, written to be read aloud. No production code changes.
 - **The brief (course assignment, summarized):** Part 1, about 3 minutes, a demo built around one real input or user story, for a user who is another engineer deciding whether to rely on TinyCask: (1) *what it is*, run as that user would run it; (2) *how it is built*, the main parts and how the example passes through them; (3) *how it is tested*, the one most convincing piece of evidence, shown running. Part 2, 3–4 minutes, "feedback on feedback": pick one idea from a review of the semester, say whether you agree, and show what changed (or argue why not); more than one item is optional. A short retrospective closes the video.
