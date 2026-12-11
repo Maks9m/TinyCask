@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
@@ -294,6 +295,146 @@ func TestCompact_ConcurrentCloseWaitsForTheFirst(t *testing.T) {
 	require.NoError(t, recvOrFail(t, first))
 	requireOnlyEngineError(t, recvOrFail(t, compacted), ErrClosed)
 	e = reopen(t, fsys, fsys, testDir, opts)
+	h.check(t, e)
+}
+
+// TestCompact_CloseWaitsForRunningMerge (ARCHITECTURE §5.7 step 2): Close
+// does not return while a merge is still inside its work. The merge is held
+// at afterCopy; Close must reach its wait for running merges, and returns
+// only after the merge, released, has stopped with ErrClosed.
+func TestCompact_CloseWaitsForRunningMerge(t *testing.T) {
+	fsys := simfs.New()
+	opts := testOptions(limits{})
+	h := buildCompactable(t, fsys, opts)
+	p := newPause(t)
+	opts.afterCopy = p.hook
+	e, err := Open(fsys, testDir, opts)
+	require.NoError(t, err)
+
+	compacted := make(chan error, 1)
+	go func() { compacted <- e.Compact(context.Background()) }()
+	waitOrFail(t, p.held, "the merge never reached afterCopy")
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- e.Close() }()
+	waitCloseWaitsForMerges(t, closeDone)
+	p.release()
+
+	requireOnlyEngineError(t, recvOrFail(t, compacted), ErrClosed)
+	require.NoError(t, recvOrFail(t, closeDone))
+	e = reopen(t, fsys, fsys, testDir, opts)
+	h.check(t, e)
+}
+
+// waitCloseWaitsForMerges waits until some goroutine is blocked in Close's
+// wait for running merges (a WaitGroup.Wait called by close), read from the
+// goroutine stacks. It fails at once if Close returns first. The guard only
+// turns a hang into a failure.
+func waitCloseWaitsForMerges(tb testing.TB, closeDone <-chan error) {
+	tb.Helper()
+	deadline := time.Now().Add(deadlockGuard)
+	buf := make([]byte, 1<<20)
+	for {
+		select {
+		case err := <-closeDone:
+			require.FailNow(tb, "Close returned while a merge was still running", "Close: %v", err)
+		default:
+		}
+		if closeBlockedInWait(string(buf[:runtime.Stack(buf, true)])) {
+			return
+		}
+		if time.Now().After(deadline) {
+			require.FailNow(tb, "deadlock guard: Close never reached its wait for running merges")
+		}
+		runtime.Gosched()
+	}
+}
+
+// closeBlockedInWait reports whether a goroutine dump has a frame of
+// sync.(*WaitGroup).Wait whose caller is the engine's close. Each frame is
+// a function line followed by a tab-indented file:line.
+func closeBlockedInWait(dump string) bool {
+	lines := strings.Split(dump, "\n")
+	for i, l := range lines {
+		if !strings.HasPrefix(l, "sync.(*WaitGroup).Wait(") {
+			continue
+		}
+		for _, caller := range lines[i+1:] {
+			if !strings.HasPrefix(caller, "\t") {
+				if strings.Contains(caller, "/internal/engine.(*Engine).close(") {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+// TestCompact_SimultaneousCallersRunOneMerge (DD 2.5: at most one merge at
+// a time): eight Compact calls released together, many rounds. In each
+// round the first merge is held at afterCopy until the seven others have
+// returned, so a second merge, if one started, is in flight beside it and
+// is seen. Every round must run exactly one merge; the others get
+// ErrCompactionRunning. The overlap needs the check and the set of the
+// single-flight flag to interleave, so it is a stress test, but the oracle
+// is exact.
+func TestCompact_SimultaneousCallersRunOneMerge(t *testing.T) {
+	const rounds, callers = 400, 8
+	type round struct {
+		returned atomic.Int32
+		others   chan struct{} // closed when callers-1 have returned
+		overlap  chan struct{} // closed when a second merge is in flight
+		once     sync.Once
+	}
+	var cur atomic.Pointer[round]
+	var inflight, maxInflight atomic.Int32
+	opts := testOptions(limits{})
+	opts.afterCopy = func() {
+		r := cur.Load()
+		if n := inflight.Add(1); n > 1 {
+			maxInflight.Store(n)
+			r.once.Do(func() { close(r.overlap) })
+		}
+		defer inflight.Add(-1)
+		select {
+		case <-r.others:
+		case <-r.overlap:
+		case <-time.After(deadlockGuard):
+		}
+	}
+	e := openTest(t, simfs.New(), opts)
+	h := newHistory()
+	for i := range 6 {
+		h.put(t, e, numKey(i), "v")
+	}
+
+	for i := 0; i < rounds && maxInflight.Load() <= 1; i++ {
+		r := &round{others: make(chan struct{}), overlap: make(chan struct{})}
+		cur.Store(r)
+		start := make(chan struct{})
+		var merges atomic.Int32
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				<-start
+				err := e.Compact(context.Background())
+				switch {
+				case err == nil:
+					merges.Add(1)
+				case errors.Is(err, ErrCompactionRunning):
+					if r.returned.Add(1) == callers-1 {
+						close(r.others)
+					}
+				default:
+					assert.NoError(t, err)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.EqualValues(t, 1, merges.Load(), "round %d: merges that ran", i)
+	}
+	assert.LessOrEqual(t, maxInflight.Load(), int32(1), "two merges ran at the same time")
 	h.check(t, e)
 }
 

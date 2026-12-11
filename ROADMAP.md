@@ -475,7 +475,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'Hint|Crash|Fault|Model|Prop' ./internal/... && make bench`
 
 ## G12 — Deterministic tests for missed sabotages and negative scenarios (3.5 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `test/sabotage-gaps`
 - **Goal:** Every sabotage of the report that was missed, caught only by a randomized property, caught only in some runs or caught only as a hang gets one deterministic test, and every "missing" or "partly" cell of the report's negative-scenario table gets a test or a written reason.
 - **Read first:** `EARLY_FINAL_FEEDBACK.md` §9, §12, §13 (real gaps), §14, Appendix B (diffs of sabotages 21, 28, 37, 39, 40, 41, 45, 48), Appendix C (check tests).

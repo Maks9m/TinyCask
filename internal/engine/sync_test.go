@@ -27,18 +27,21 @@ func TestOpen_RejectsBadSyncOptions(t *testing.T) {
 	tests := []struct {
 		name string
 		opts Options
+		want string // in the message, so an unrelated Open failure cannot pass
 	}{
-		{"unknown policy", Options{Sync: SyncNever + 1}},
-		{"negative interval", Options{SyncInterval: -time.Second}},
+		{"unknown policy", Options{Sync: SyncNever + 1}, "unknown sync policy SyncPolicy(3)"},
+		{"negative interval", Options{SyncInterval: -time.Second}, "SyncInterval -1s is negative"},
 		// DD 2.8.3: an interval only makes sense with the interval policy.
-		{"interval with always", Options{Sync: SyncAlways, SyncInterval: time.Second}},
-		{"interval with never", Options{Sync: SyncNever, SyncInterval: time.Second}},
+		{"interval with always", Options{Sync: SyncAlways, SyncInterval: time.Second},
+			"SyncInterval 1s is only valid with sync policy interval, not always"},
+		{"interval with never", Options{Sync: SyncNever, SyncInterval: time.Second},
+			"SyncInterval 1s is only valid with sync policy interval, not never"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fsys := simfs.New()
 			_, err := Open(fsys, testDir, tc.opts)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.want)
 			_, err = fsys.List(testDir)
 			require.ErrorIs(t, err, fs.ErrNotExist, "bad options are rejected before touching the disk")
 		})

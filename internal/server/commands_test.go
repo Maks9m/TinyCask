@@ -103,6 +103,29 @@ func TestDispatch_DifferencesFromRedis(t *testing.T) {
 
 func bulk(s string) string { return fmt.Sprintf("$%d\r\n%s\r\n", len(s), s) }
 
+// statsStore is a fakeStore whose Stats returns st.
+type statsStore struct {
+	*fakeStore
+	st engine.Stats
+}
+
+func (s statsStore) Stats() engine.Stats { return s.st }
+
+// DD 2.8.4: each INFO line prints its own Stats field. Every field has a
+// different value, so a line that prints another field (segments from
+// DataFiles, say) shows.
+func TestDispatch_InfoReportsEachField(t *testing.T) {
+	t.Parallel()
+	st := engine.Stats{
+		Keys: 1, Segments: 2, DataFiles: 3, DiskBytes: 40, LiveBytes: 5,
+		GarbageRatio: 0.875, ReadOnly: true, Compactions: 6,
+	}
+	runSteps(t, statsStore{newFakeStore(), st}, []step{
+		{req: "INFO\r\n", reply: bulk("keys:1\r\nsegments:2\r\ndisk_bytes:40\r\nlive_bytes:5\r\n" +
+			"garbage_ratio:0.8750\r\nread_only:1\r\ncompactions:6\r\n")},
+	})
+}
+
 // DD 2.1: command names are case-insensitive, ASCII only.
 func TestDispatch_CaseInsensitive(t *testing.T) {
 	t.Parallel()

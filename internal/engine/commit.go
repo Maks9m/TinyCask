@@ -46,6 +46,7 @@ func (e *Engine) commit(r *request) error {
 	e.queue = append(e.queue, r)
 	leader := len(e.queue) == 1
 	e.queueMu.Unlock()
+	e.opts.afterEnqueue()
 
 	if !leader && !<-r.wake {
 		return r.err

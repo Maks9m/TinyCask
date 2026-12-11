@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,51 @@ func newPause(tb testing.TB) *pause {
 	// writer lock while Close waits for it.
 	tb.Cleanup(p.release)
 	return p
+}
+
+// TestHook_AfterEnqueueOneRequestLeads (DD 2.3.1 steps 2 and 6): Put A has
+// joined the empty queue and is held before it leads; Put B joins behind
+// it. Whether a request leads is fixed when it joins, so A leads a batch
+// that takes B too. If the check were made later, both would see a queue
+// of two and wait for a leader that never comes: the test then fails at
+// its deadline and names the stuck commit.
+func TestHook_AfterEnqueueOneRequestLeads(t *testing.T) {
+	fsys := simfs.New()
+	opts := testOptions(limits{})
+	p := newPause(t)
+	opts.afterEnqueue = p.hook
+	opts.Sync = SyncAlways // one fsync per batch shows the batch
+	e, err := Open(fsys, testDir, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, e.Close()) })
+	t.Cleanup(p.release)
+	mark := len(fsys.Log())
+
+	a := make(chan error, 1)
+	go func() { a <- e.Put([]byte("a"), []byte("A")) }()
+	waitOrFail(t, p.held, "Put A never joined the queue")
+	b := make(chan error, 1)
+	go func() { b <- e.Put([]byte("b"), []byte("B")) }()
+	waitQueueLen(t, e, 2, "Put B never joined the queue behind A")
+	p.release()
+
+	deadline := time.After(deadlockGuard)
+	for _, w := range []struct {
+		name string
+		done chan error
+	}{{"Put A", a}, {"Put B", b}} {
+		select {
+		case err := <-w.done:
+			require.NoError(t, err, w.name)
+		case <-deadline:
+			require.FailNowf(t, "commit stuck", "%s never returned: no request of the queue leads", w.name)
+		}
+	}
+	s1 := storage.SegmentName(1)
+	assert.Equal(t, []string{"write " + s1, "write " + s1, "sync " + s1}, fsys.Log()[mark:],
+		"A leads one batch with B in it: two appends, one fsync")
+	assertValue(t, e, "a", "A")
+	assertValue(t, e, "b", "B")
 }
 
 // requireWriterLockHeld checks the writer lock is held by the paused

@@ -28,19 +28,51 @@ const maxCallsPerOp = 200
 type openFixture struct {
 	name  string
 	build func(tb testing.TB, fsys *simfs.SimFS) *history
+	// readOnly lists the calls whose failure damages the store, so Open
+	// fails with ErrReadOnly (DD 2.7.3); a failure of any other call is
+	// ErrIO (DD 2.3.3.4). Never ErrCorrupt: no byte failed validation.
+	readOnly []openCall
+}
+
+// openCall is the k-th call of op during Open; what is the step the error
+// message must name.
+type openCall struct {
+	op   simfs.Op
+	k    int
+	what string
 }
 
 func openFixtures() []openFixture {
 	return []openFixture{
-		{"new directory", func(testing.TB, *simfs.SimFS) *history { return newHistory() }},
+		{"new directory", func(testing.TB, *simfs.SimFS) *history { return newHistory() }, []openCall{
+			// The directory sync after the active segment is created.
+			{simfs.OpSyncDir, 3, "create active segment 1"},
+		}},
 		{"data with a stale tmp file and a torn tail", func(tb testing.TB, fsys *simfs.SimFS) *history {
 			h, last, _ := buildMultiSegment(tb, fsys, testDir)
 			// Longer than a header, so the classifier reads past the stop.
 			appendBytes(tb, fsys, testDir, last, []byte(strings.Repeat("t", 3*storage.HeaderSize)))
 			writeDataFile(tb, fsys, testDir, tmp(1, 2, 99).String(), false, putRec("x", "unfinished"))
 			return h
+		}, []openCall{
+			// Sync 1 makes the cut torn tail durable, before any file is
+			// registered: ErrIO. Syncs 2 and 3 seal the files Open registers.
+			{simfs.OpSync, 2, "register seg_0000000001.data"},
+			{simfs.OpSync, 3, "register seg_0000000002.data"},
+			{simfs.OpSyncDir, 4, "create active segment 100"},
 		}},
 	}
+}
+
+// wantOpenError is the step the message must name ("" for any) and the
+// engine error Open must return when the k-th call of op fails.
+func (fx openFixture) wantOpenError(op simfs.Op, k int) (what string, want error) {
+	for _, c := range fx.readOnly {
+		if c.op == op && c.k == k {
+			return c.what, ErrReadOnly
+		}
+	}
+	return "", ErrIO
 }
 
 // changesDisk reports whether a log entry changes the directory or a file.
@@ -57,7 +89,9 @@ func changesDisk(entry string) bool {
 // TestFault_EveryOpenCallFails reaches every fault point of Open (DD 3.5): for
 // each operation it fails the k-th call, k = 1, 2, … until Open succeeds
 // without reaching it. After each failure:
-//   - Open returns the injected error, never ErrCorrupt, and releases LOCK;
+//   - Open returns the injected error inside the exact engine error the
+//     fixture's table gives for that call (ErrReadOnly or ErrIO, never
+//     ErrCorrupt), and releases LOCK;
 //   - if the log shows Open changed nothing, the directory is byte-identical;
 //     otherwise it only made the idempotent repairs of ARCHITECTURE §13 item 3
 //     (DD 2.4: delete *.tmp, cut the torn tail, add an empty segment);
@@ -84,7 +118,10 @@ func TestFault_EveryOpenCallFails(t *testing.T) {
 					}
 					fired++
 					require.Error(t, err, "k=%d: the fault fired, so Open must fail", k)
-					requireTranslatedIO(t, err, simfs.ErrInjected, "k=%d", k) // DD 2.3.3.4
+					what, want := fx.wantOpenError(op, k)
+					require.ErrorIs(t, err, simfs.ErrInjected, "k=%d: the cause stays in the chain", k)
+					requireOnlyEngineError(t, err, want)
+					require.ErrorContains(t, err, what, "k=%d", k)
 					if _, lerr := fsys.List(testDir); lerr == nil {
 						requireLockFree(t, fsys, testDir) // else Open failed before creating it
 					}

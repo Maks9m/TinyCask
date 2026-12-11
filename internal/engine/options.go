@@ -91,6 +91,10 @@ type Options struct {
 	// afterCompactCheck runs after each check of the compaction trigger,
 	// once the merge it started (if any) has returned; tests wait on it.
 	afterCompactCheck func()
+	// afterEnqueue runs in commit once the request has joined the queue,
+	// with no lock held, before it leads or waits; the leader check belongs
+	// to the same critical section as the join (DD 2.3.1 step 2).
+	afterEnqueue func()
 	// afterAppend runs in the commit leader right after a frame lands,
 	// with the writer lock held, before KeyDir is updated.
 	afterAppend func()
@@ -181,7 +185,7 @@ func (o Options) withDefaults() (Options, error) {
 		return o, err
 	}
 	hooks := []*func(){
-		&o.afterTick, &o.afterCompactCheck, &o.afterAppend, &o.afterDeleteCheck,
+		&o.afterTick, &o.afterCompactCheck, &o.afterEnqueue, &o.afterAppend, &o.afterDeleteCheck,
 		&o.afterLookup, &o.afterCopy, &o.afterSwap, &o.afterSegmentHint,
 	}
 	for _, hook := range hooks {
