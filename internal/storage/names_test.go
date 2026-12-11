@@ -16,6 +16,8 @@ func TestFileName_Format(t *testing.T) {
 	assert.Equal(t, "compact_0000000003_0000000005_0000000042.tmp", CompactTmpName(iv, 42))
 	assert.Equal(t, "compact_0000000003_0000000005_0000000042.hint", HintName(iv, 42))
 	assert.Equal(t, "compact_0000000003_0000000005_0000000042.hint.tmp", HintTmpName(iv, 42))
+	assert.Equal(t, "seg_0000000007.hint", SegmentHintName(7))
+	assert.Equal(t, "seg_0000000007.hint.tmp", SegmentHintTmpName(7))
 	assert.Equal(t, "seg_4294967295.data", SegmentName(math.MaxUint32))
 	assert.Equal(t, "seg_0000000000.data", SegmentName(0))
 	assert.Empty(t, FileName{Kind: 0, ID: 1}.String(), "unknown kind has no name")
@@ -25,7 +27,9 @@ func TestFileName_Format(t *testing.T) {
 // the interval in its name (DD 2.1, Storage item 8).
 func TestFileName_Interval(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, Interval{Lo: 7, Hi: 7}, FileName{Kind: KindSegment, ID: 7}.Interval())
+	for _, k := range []FileKind{KindSegment, KindSegmentHint, KindSegmentHintTmp} {
+		assert.Equal(t, Interval{Lo: 7, Hi: 7}, FileName{Kind: k, ID: 7}.Interval(), "%v", k)
+	}
 	out := CompactFile(Interval{Lo: 3, Hi: 5}, 9)
 	for _, k := range []FileKind{KindCompact, KindCompactTmp, KindHint, KindHintTmp} {
 		assert.Equal(t, Interval{Lo: 3, Hi: 5}, out.WithKind(k).Interval(), "%v", k)
@@ -68,12 +72,14 @@ func TestInterval_Relations(t *testing.T) {
 func TestFileName_RoundTrip(t *testing.T) {
 	t.Parallel()
 	ids := []uint32{0, 1, 9, 10, 123456789, math.MaxUint32 - 1, math.MaxUint32}
-	for _, id := range ids {
-		want := FileName{Kind: KindSegment, ID: id}
-		got, ok, err := ParseFileName(want.String())
-		require.NoError(t, err, want.String())
-		require.True(t, ok, want.String())
-		assert.Equal(t, want, got)
+	for _, kind := range []FileKind{KindSegment, KindSegmentHint, KindSegmentHintTmp} {
+		for _, id := range ids {
+			want := FileName{Kind: kind, ID: id}
+			got, ok, err := ParseFileName(want.String())
+			require.NoError(t, err, want.String())
+			require.True(t, ok, want.String())
+			assert.Equal(t, want, got)
+		}
 	}
 	intervals := []FileName{
 		{ID: 1, Lo: 0, Hi: 0},
@@ -110,7 +116,9 @@ func TestParseFileName_IgnoresUnknownNames(t *testing.T) {
 		"compact_0000000001_0000000002_0000000003.hint~",
 		"compact_0000000001_0000000002_0000000003.hint.bak",
 		"compact_0000000001_0000000002_0000000003.HINT",
-		"seg_0000000001.hint",
+		"seg_0000000001.hint~",
+		"seg_0000000001.hint.bak",
+		"seg_0000000001.HINT",
 		".seg_0000000001.data",
 		"0000000001.data",
 	} {
@@ -152,6 +160,9 @@ func TestParseFileName_RejectsMalformed(t *testing.T) {
 		{"hi above id", "compact_0000000003_0000000010_0000000009.hint"},
 		{"id zero", "compact_0000000000_0000000000_0000000000.tmp"},
 		{"hint of a data name", "compact_0000000001_0000000002_0000000003.data.hint"},
+		{"segment hint of a data name", "seg_0000000001.data.hint"},
+		{"short segment hint number", "seg_1.hint"},
+		{"segment hint tmp above uint32", "seg_4294967296.hint.tmp"},
 	} {
 		got, ok, err := ParseFileName(c.name)
 		require.ErrorIs(t, err, ErrBadFileName, "%s: %q", c.why, c.name)
@@ -168,7 +179,58 @@ func TestFileName_Readable(t *testing.T) {
 	assert.False(t, FileName{Kind: KindCompactTmp}.Readable())
 	assert.False(t, FileName{Kind: KindHint}.Readable(), "a hint is never a source of data (DD 2.2.2)")
 	assert.False(t, FileName{Kind: KindHintTmp}.Readable())
+	assert.False(t, FileName{Kind: KindSegmentHint}.Readable(), "a hint is never a source of data (DD 2.2.2)")
+	assert.False(t, FileName{Kind: KindSegmentHintTmp}.Readable())
 	assert.False(t, FileName{}.Readable())
+}
+
+// TestFileName_HintMapping: a data file and its hint name each other, the
+// segment hint seg_<id>.hint of DD 2.2.3 and the output hint of DD 2.2.2.
+func TestFileName_HintMapping(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		data, hint, tmp FileName
+	}{
+		{
+			FileName{Kind: KindSegment, ID: 7},
+			FileName{Kind: KindSegmentHint, ID: 7},
+			FileName{Kind: KindSegmentHintTmp, ID: 7},
+		},
+		{
+			CompactFile(Interval{Lo: 3, Hi: 5}, 9),
+			CompactFile(Interval{Lo: 3, Hi: 5}, 9).WithKind(KindHint),
+			CompactFile(Interval{Lo: 3, Hi: 5}, 9).WithKind(KindHintTmp),
+		},
+	}
+	for _, c := range cases {
+		hint, ok := c.data.Hint()
+		require.True(t, ok, "%s", c.data)
+		assert.Equal(t, c.hint, hint)
+		tmp, ok := c.data.HintTmp()
+		require.True(t, ok, "%s", c.data)
+		assert.Equal(t, c.tmp, tmp)
+		data, ok := c.hint.DataFile()
+		require.True(t, ok, "%s", c.hint)
+		assert.Equal(t, c.data, data)
+		assert.True(t, c.hint.IsHint())
+		assert.False(t, c.hint.IsTmp())
+		assert.True(t, c.tmp.IsTmp())
+		assert.False(t, c.tmp.IsHint())
+		assert.False(t, c.data.IsHint())
+		assert.False(t, c.data.IsTmp())
+	}
+	for _, k := range []FileKind{KindCompactTmp, KindHint, KindHintTmp, KindSegmentHint, KindSegmentHintTmp} {
+		n := FileName{Kind: k, ID: 9, Lo: 3, Hi: 5}
+		_, ok := n.Hint()
+		assert.False(t, ok, "%v has no hint", k)
+		_, ok = n.HintTmp()
+		assert.False(t, ok, "%v has no hint tmp", k)
+	}
+	for _, k := range []FileKind{KindSegment, KindCompact, KindCompactTmp, KindHintTmp, KindSegmentHintTmp} {
+		_, ok := FileName{Kind: k, ID: 9, Lo: 3, Hi: 5}.DataFile()
+		assert.False(t, ok, "%v is not a finished hint", k)
+	}
+	assert.True(t, FileName{Kind: KindCompactTmp}.IsTmp())
 }
 
 func TestFileKind_String(t *testing.T) {
@@ -178,5 +240,7 @@ func TestFileKind_String(t *testing.T) {
 	assert.Equal(t, "compact-tmp", KindCompactTmp.String())
 	assert.Equal(t, "hint", KindHint.String())
 	assert.Equal(t, "hint-tmp", KindHintTmp.String())
+	assert.Equal(t, "segment-hint", KindSegmentHint.String())
+	assert.Equal(t, "segment-hint-tmp", KindSegmentHintTmp.String())
 	assert.Equal(t, "FileKind(9)", FileKind(9).String())
 }

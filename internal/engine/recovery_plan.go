@@ -13,8 +13,8 @@ import (
 // is opened or changed (ARCHITECTURE §5.4 step 2).
 type recoveryPlan struct {
 	// remove: every *.tmp, every superseded data file, and every hint whose
-	// data file does not survive planning (DD 2.4.2). A hint rejected while
-	// replaying joins it.
+	// data file does not survive planning (DD 2.4.2). Hints rejected while
+	// replaying are removed with them (replayResult.rejected).
 	remove []storage.FileName
 	// replay: the surviving data files in replay order, by ascending
 	// interval (DD 2.1, Storage item 8; DD 2.4.3).
@@ -22,10 +22,11 @@ type recoveryPlan struct {
 	nextID uint32 // new active segment: one above every number in a name
 }
 
-// replayItem is one surviving data file and, for an output, its hint.
+// replayItem is one surviving data file and its hint: an output's
+// (DD 2.2.2) or a sealed segment's (DD 2.2.3).
 type replayItem struct {
 	name storage.FileName
-	hint *storage.FileName // nil: no hint, or a segment
+	hint *storage.FileName // nil: no hint file
 }
 
 // planRecovery applies the naming and supersession rules (DD 2.4.2). Non-data
@@ -57,9 +58,9 @@ func planRecovery(names []string) (recoveryPlan, error) {
 		case storage.KindCompact:
 			data = append(data, name)
 			outputs = append(outputs, name)
-		case storage.KindHint:
+		case storage.KindHint, storage.KindSegmentHint:
 			hints = append(hints, name)
-		case storage.KindCompactTmp, storage.KindHintTmp:
+		case storage.KindCompactTmp, storage.KindHintTmp, storage.KindSegmentHintTmp:
 			plan.remove = append(plan.remove, name)
 		}
 	}
@@ -91,8 +92,9 @@ func planRecovery(names []string) (recoveryPlan, error) {
 		plan.replay[i] = replayItem{name: f}
 	}
 	for _, h := range hints {
-		if i, ok := pos[h.WithKind(storage.KindCompact)]; ok {
-			// Each surviving output uses its own hint (DD 2.4.6).
+		data, _ := h.DataFile()
+		if i, ok := pos[data]; ok {
+			// Each surviving data file uses its own hint (DD 2.4.6).
 			plan.replay[i].hint = &h
 		} else {
 			// Its data file is superseded or missing (DD 2.4.2).

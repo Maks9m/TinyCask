@@ -50,9 +50,9 @@ internal/vfs/            FS and File interfaces, OSFS, sentinel errors
 internal/vfs/simfs/      in-memory FS with deterministic fault injection (tests only)
 internal/vfs/vfstest/    conformance suite run against OSFS and SimFS (imported only by tests)
 internal/index/          KeyDir
-internal/storage/        record codec, hint codec, file naming, segment, file set (Store), scanner, stop classifier
-internal/compactor/      merge algorithm, hint writing
-internal/engine/         façade, commit queue, recovery, durability, compaction scheduling, errors
+internal/storage/        record codec, hint codec, hint-file writer, file naming, segment, file set (Store), scanner, stop classifier
+internal/compactor/      merge algorithm, building the output's hint
+internal/engine/         façade, commit queue, recovery, durability, compaction scheduling, segment hint writer, errors
 internal/server/         RESP parser/writer, TCP server, command dispatch
 scripts/                 smoke.sh, bench.sh (redis-benchmark driver)
 ```
@@ -93,12 +93,13 @@ Layout and validity rules: **DD 2.2.1**. Implementation notes:
 
 ### 3.2 Hint file
 
-Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.6**. Implementation: `storage/hint.go` holds the layout and the writer, `storage/hint_read.go` the reader.
+Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.6**. Implementation: `storage/hint.go` holds the layout and the `HintWriter`, `storage/hint_read.go` the reader, `storage/hint_file.go` the one code path that puts a hint on disk (`Store.writeHintFile`) and the segment hint builder.
 
 - Header 32 B (magic, `DataFileID`, `IntervalLo`, `IntervalHi`, `DataFileSize`, CRC); entry 29 B + key, carrying the record's `Type` (1 = PUT, 2 = tombstone with `ValSize = 0`); trailer 16 B. A golden test pins the bytes (`testdata/hint_v2.hex`, computed outside the Go code). Hint v1 is retired: its magic fails the header check, under its own rule name so the log says why.
-- `HintWriter` appends one entry per copied record (a PUT or a kept tombstone) and writes the header and trailer in `Finish(data FileName, dataSize int64)`. The compactor owns the file and its fsync, rename and `SyncDir` (§5.5).
+- `HintWriter` collects one entry per record (for an output, each copied PUT or kept tombstone) and writes the header and trailer in `Finish(data FileName, dataSize int64)`.
+- `Store.writeHintFile(data, dataSize, w)` writes the whole hint to `<hint>.tmp` with one `Write`, then `Sync`, `Close`, `Rename`, `SyncDir` (DD 2.7.2). A failed `Sync` or `SyncDir` damages the store; any other failure removes the `.tmp` and leaves the store writable. Both writers use it: `CompactOutput.WriteHint` (§5.5 step 4) and `Store.WriteSegmentHint`. `FileName.Hint`, `HintTmp` and `DataFile` map a data file to its hint names and back; no other code derives them.
 - `ReadHint(f vfs.File, data FileName, dataSize int64, fn func(HintEntry) error) error` streams entries in bounded chunks and applies every trust check, including that the header's ID and interval equal `data`'s and that the entries tile the data file exactly. Any failure returns an error wrapping `storage.ErrBadHint`; the caller falls back to a full scan.
-- **Segment hints** (DD 2.2.3, the fourth extension; built in group G11): the same v2 format for a sealed `seg_<id>.data`, with header ID and interval `id, id, id`. An engine-owned background writer builds each one from the segment's bytes after a roll, and at `Open` for every sealed segment without a hint. It owns the hint's fsync, rename and `SyncDir`. Recovery never uses the hint of the segment that is last in replay order (DD 2.4.6), because that segment is scanned for the torn-tail rule.
+- **Segment hints** (DD 2.2.3, the fourth extension): the same v2 format for a sealed `seg_<id>.data`, with header ID and interval `id, id, id`. `Store.WriteSegmentHint(ctx, id)` scans the sealed segment from offset 0 through the file set, checking every record as recovery does (a bad record means no hint: `ErrCorrupt`), builds the `HintWriter` and calls `writeHintFile`. If a merge drops the segment meanwhile, the scan fails with `ErrFileNotFound`, or the finished hint is removed again: `Drop` takes a file out of the set before it deletes the file's hint, so either `Drop` or the writer's check after the rename sees the hint (DD 2.2.3.5). The engine's background writer calls it (§5.8). Recovery never uses the hint of the segment that is last in replay order (DD 2.4.6), because that segment is scanned for the torn-tail rule.
 
 ### 3.3 Data directory
 
@@ -109,7 +110,7 @@ Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.
 | `compact_<lo>_<hi>_<id>.tmp` | Unfinished compaction. Deleted at startup. |
 | `compact_<lo>_<hi>_<id>.hint` | Hint file of the output with the same base name. |
 | `compact_<lo>_<hi>_<id>.hint.tmp` | Unfinished hint. Deleted at startup. |
-| `seg_<id>.hint` | Hint file of the sealed segment `seg_<id>.data` (DD 2.2.3; G11). Never written for the active segment. |
+| `seg_<id>.hint` | Hint file of the sealed segment `seg_<id>.data` (DD 2.2.3). Never written for the active segment. |
 | `seg_<id>.hint.tmp` | Unfinished segment hint. Deleted at startup. |
 | `LOCK` | Exclusive advisory lock held for the engine's lifetime. |
 
@@ -200,17 +201,18 @@ Delete is a commit-path request (§5.1) with a tombstone frame. Its precondition
 2. `List` → `planRecovery` (DD 2.4.2):
    - parse names (malformed → `ErrCorrupt` wrapping `storage.ErrBadFileName`);
    - a data file is **superseded** if a `compact_` file with a higher ID has an interval that contains its interval (for equal intervals the higher ID wins). Containment is transitive, so it does not matter whether the superseding output itself survives;
-   - mark for removal every `*.tmp`, every superseded data file, and every hint whose data file does not survive (superseded or missing);
+   - mark for removal every `*.tmp` (segment hint `.tmp` files included), every superseded data file, and every hint of either kind whose data file does not survive (superseded or missing);
    - sort the surviving data files by interval. If two of them overlap, or two share an ID (KeyDir could not tell them apart), fail with `ErrCorrupt`: merges never produce either. Nothing on disk has changed yet;
-   - the result is the replay list, each output paired with its hint, if it has one.
-3. For each file in the replay list:
-   - an output with a hint: `storage.ReadHint`; on success feed every entry (PUT or tombstone) to `applyLocked` and skip the scan. On `ErrBadHint`, log a warning, mark the hint for removal and scan instead. (The `ignoreHints` test option forces the scan.) Every surviving output uses its own hint.
-   - Otherwise scan from offset 0 with `storage.Scanner` (no limits, §3.1): PUT → `applyLocked(entry)`, tombstone → `applyLocked(tombstone)`.
-   - On an early stop: `storage.ClassifyStop(f, stopOffset, size)` returns `TornTail` or `Damaged`. It is a pure function over the file's bytes: it searches every offset after the stop for a whole valid record, reading in bounded chunks. `TornTail` is accepted only for the last file in replay order and only if it is a `seg_` file (DD 2.4.4); it is recorded as a pending cut. Anything else fails `Open` with `ErrCorrupt` naming the file and offset.
-4. `applyLocked` rebuilds `liveBytes` and the file counters (§4) as it goes; a file's `Size` is its size after the pending cut, if any.
+   - the result is the replay list, each data file (output or segment) paired with its hint, if it has one.
+3. Replay (`replay`, read-only: it returns a pending cut, the rejected hints and the segments that need a hint). For each file in the replay list:
+   - a file with a hint, unless it is a segment and last in replay order: `storage.ReadHint`; on success feed every entry (PUT or tombstone) to `applyLocked` and skip the scan. On `ErrBadHint`, log a warning, mark the hint for removal and scan instead. (The `ignoreHints` test option forces the scan and leaves hints alone.) Every surviving data file uses its own hint.
+   - Otherwise scan from offset 0 with `storage.Scanner` (no limits, §3.1): PUT → `applyLocked(entry)`, tombstone → `applyLocked(tombstone)`. The last segment in replay order is always scanned, because the torn-tail rule needs its bytes (DD 2.2.3.6); its hint stays for the next `Open`, when the segment is no longer last.
+   - On an early stop: `storage.ClassifyStop(f, stopOffset, size)` returns `TornTail` or `Damaged`. It is a pure function over the file's bytes: it searches every offset after the stop for a whole valid record, reading in bounded chunks. `TornTail` is accepted only for the last file in replay order and only if it is a `seg_` file (DD 2.4.4); it is recorded as a pending cut, and that segment's hint, which no longer tiles it, is marked for removal. Anything else fails `Open` with `ErrCorrupt` naming the file and offset.
+   - Every segment that ends without a hint (none, rejected, or removed with a cut) is noted for the hint writer.
+4. `applyLocked` rebuilds `liveBytes` and the file counters (§4) as it goes; a file's `Size` is its size after the pending cut, if any. From a hint, `Size` is the hint's `DataFileSize`; the counters are the same either way.
 5. Apply (DD 2.4.5): remove the marked files and `SyncDir` (only if any were removed); truncate the pending cut and `Sync` it; `Store.Register(name)` for every replayed file (open, `Sync`, mark sealed: §6). Registering changes no directory entry; the next `SyncDir` is step 6's.
-6. `Store.CreateActive(nextID)`, where `nextID` is one above every number in any file name (an `ID`, `Lo` or `Hi`, `*.tmp` included, so a reserved ID is never reused), or 1; `SyncDir`; set `diskBytes`. The engine's ID counter continues from `nextID + 1`.
-7. Start the background goroutines (fsync ticker, compaction trigger).
+6. `Store.CreateActive(nextID)`, where `nextID` is one above every number in any file name (an `ID`, `Lo` or `Hi`, `*.tmp` and hints included, so a reserved ID is never reused), or 1; `SyncDir`; set `diskBytes`. The engine's ID counter continues from `nextID + 1`. Queue the segments noted in step 3 for the hint writer.
+7. Start the background goroutines (fsync ticker, compaction trigger, segment hint writer, DD 2.4.7).
 
 Startup always creates a fresh active segment and never appends to a file from a previous run. Every error leaving `Open` is translated (§8).
 
@@ -236,7 +238,7 @@ Compactor side (`compactor.Run`), no writer lock held:
 4. Write the `.hint.tmp` from the `HintWriter`, `Sync`, `Rename` to `.hint`, `SyncDir`. A non-sync failure here removes the `.hint.tmp` and continues without a hint (DD 2.5.4).
 5. `Store.Register` the output as a sealed file. Its ID may be above the active segment's; the Store orders it by interval (§6).
 6. Swap the index with `KeyDir.UpdateIfBatch` in batches of ≤ 1024 keys, on an exact `(FileID, ValueOffset)` match with `From` (DD 2.5.5). The old condition `FileID < M` would be wrong: a step does not roll, so the active segment's ID may be below `M`. The compactor sums the record sizes of the swaps that applied. Test hook `afterSwap`.
-7. `Store.Drop(window)` (after this, readers holding an old entry get `ErrFileNotFound` and retry), delete the window's files and their hints in any order, `SyncDir`. Back in the engine, under the writer lock: the output's counters get `Size` = its size, `Live` += the swapped bytes, `Tomb` = the copied tombstone bytes; the window's counters are deleted; `diskBytes` is recomputed.
+7. `Store.Drop(window)` (after this, readers holding an old entry get `ErrFileNotFound` and retry), delete the window's files and their hints (output and segment hints, DD 2.2.3.5) in any order, `SyncDir`. No order matters: recovery removes a hint whose data file is gone and a data file a committed output supersedes (§5.4 step 2), so no crash leaves a hint trusted for a file that no longer exists. Back in the engine, under the writer lock: the output's counters get `Size` = its size, `Live` += the swapped bytes, `Tomb` = the copied tombstone bytes; the window's counters are deleted; `diskBytes` is recomputed.
 
 Failure handling (DD 2.5.7): a failed `Sync`/`SyncDir` anywhere makes the store refuse writes, which makes the engine read-only (§6). Any other error or a context cancellation before step 3 deletes the `.tmp` and leaves everything as it was. After step 3, a failed `Register` or swap also makes the store refuse writes (`Store.Damage`): the output supersedes the window on disk but is not served, and a later step could write an output nested in it with a higher ID, which recovery rejects. A reopen brings memory and disk back in step. A failed remove of an input does not: recovery removes leftovers.
 
@@ -261,26 +263,40 @@ Trigger: a ticker (default 10 s) checks garbage ratio ≥ `CompactRatio` and `di
 
 If no next ID exists (`uint32` exhausted), `Roll` returns `storage.ErrIDsExhausted` and marks the store as refusing writes (DD 2.1, Storage item 7).
 
+After a successful roll, the engine (`rollLocked`, under the writer lock) queues the segment it sealed for the hint writer (§5.8). Queueing never blocks.
+
 ### 5.7 Close
 
-1. Cancel the background context and wait for its goroutines (fsync ticker, compaction trigger).
+1. Cancel the background context and wait for its goroutines (fsync ticker, compaction trigger, segment hint writer). A hint being written finishes its current call and is abandoned; the next `Open` queues its segment again.
 2. Under the writer lock: cancel a running compaction and mark the engine closed. There is no separate drain: a commit leader checks the closed flag under the same lock, so every request still queued gets `ErrClosed` from its leader.
 3. Without the writer lock, wait for the cancelled compaction to finish (it takes the lock to clean up and removes its `.tmp`).
 4. Under the writer lock: `Sync` the active segment, close all files, release `LOCK`.
 
 Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `Close` returns its value or `ErrClosed`: `Store.ReadAt` is safe concurrently with `Store.Close`.
 
+### 5.8 Segment hint writer — DD 2.2.3
+
+`engine/segment_hints.go`. One goroutine, started with the other background tasks (§5.4 step 7) and stopped by `Close` (§5.7 step 1).
+
+1. The queue is a slice of segment IDs guarded by its own leaf mutex, plus a wake channel with room for one signal, so a push never blocks. A roll pushes the segment it sealed (§5.6); `Open` pushes every sealed segment left without a hint (§5.4 step 3).
+2. The loop pops one ID at a time until the queue is empty, then waits for the next push or for its context to end.
+3. For each ID: if the store refuses writes, skip it (DD 2.2.3.4). Otherwise `Store.WriteSegmentHint` (§3.2), with no engine lock held: it reads through the file set, never under the writer lock or `KeyDir.mu`, so it blocks neither commits, rolls nor `Get`.
+4. Outcomes: success; `ErrFileNotFound` (a merge dropped the segment, and its hint with it), ignored; a canceled context (`Close`), ignored; a failed `Sync` or `SyncDir` damages the store, so the engine is read-only and an error is logged (DD 2.7.3); any other failure is logged as a warning and only means the next `Open` scans the segment and queues it again.
+
+The test option `manualSegmentHints` starts no goroutine; the queue still fills, and a test drains it on its own goroutine (`writeSegmentHints`), so a SimFS fault armed by call count hits the call the test means.
+
 ## 6. Concurrency model
 
 | Lock | Owner | Protects | Held during I/O? |
 | --- | --- | --- | --- |
 | `queueMu` `sync.Mutex` | `engine` | the commit queue slice and leader hand-off | never |
+| `segmentHintQueue.mu` `sync.Mutex` | `engine` | the segment hint writer's queue of IDs (§5.8) | never |
 | writer `sync.Mutex` | `engine` | a commit batch (appends + sync + matching KeyDir updates), roll, the ID counter, the file counters, compaction start (window selection) and end (counter transfer) | yes (append, batch sync) |
 | `KeyDir.mu` `sync.RWMutex` | `index` | the map | **never** |
 | `Store.mu` `sync.RWMutex` | `storage` | the file set (ID → open file) | read lock: yes, for the `pread`; write lock: only for map changes |
 | `Store.writeMu` `sync.Mutex` | `storage` | the single-writer contract of the active-file calls `Append`/`CreateActive`/`Roll`. `Register` and `Drop` are not under it: the compactor calls them without the writer lock (§5.5), and they never touch the active file, only sealed files and the file map (under `Store.mu`) | yes |
 
-- **Lock order: writer → KeyDir → Store.** Never acquire in the reverse direction. Never call into the engine while holding `KeyDir.mu`. `queueMu` is a leaf: held only to push or pop, never while taking another lock.
+- **Lock order: writer → KeyDir → Store.** Never acquire in the reverse direction. Never call into the engine while holding `KeyDir.mu`. `queueMu` and `segmentHintQueue.mu` are leaves: held only to push or pop, never while taking another lock (a roll pushes to the hint queue under the writer lock).
 - `Store.writeMu` is taken with `TryLock`: if a second caller overlaps, the call returns `storage.ErrConcurrentWrite` instead of silently handing out duplicate offsets. The engine's writer lock means this never happens in correct code; tests prove the guard fires.
 - **Read-only has one owner:** the store's `damaged` flag. The engine has no flag of its own: `writableLocked()` and `Stats().ReadOnly` both read `Store.Writable()`, so `INFO` can never report a writable engine whose store refuses writes. Every path that can damage the store (failed truncate, failed sync of a file or directory, IDs exhausted) sets the flag inside `storage`.
 - **Sealed ⇒ synced:** `Store` has one sealing operation, "`Sync`, then mark sealed", used by `Roll` and `Register`. No other code sets the flag.
@@ -289,8 +305,8 @@ Later calls return `ErrClosed`, and `Close` is idempotent. A `Get` that races `C
 - **File counters** (§4) are a map guarded by the writer lock: they change in the commit leader and at the end of a compaction (both under the lock) and during replay (before the engine is shared). They are plain fields, not atomics (DD 2.6): the writer lock keeps the three numbers of a file consistent with each other. Between the swap (step 6) and the end of the compaction (step 7) a commit may already subtract from the output's `Live`; the sum is right once step 7 adds the swapped bytes. Window selection reads the counters under the writer lock, and no swap is pending then, because only one compaction runs at a time.
 - The interval fsync grabs the active file under the writer lock, releases it, then calls `Sync` outside the lock so writers are not stalled.
 - Files are closed only after they are removed from the Store under its write lock, which guarantees no read is in flight on them.
-- **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCompactCheck`, `afterCopy`, `afterSwap`), so the engine's public API exposes none. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
-- Goroutines: accept loop, one per connection, fsync ticker (`sync=interval` only), compaction ticker, a running compaction. Every one is tied to a `context.Context` and a `sync.WaitGroup`; `Close`/shutdown waits for all of them. No goroutine outlives its owner.
+- **Test hooks:** unexported no-op function fields in the engine's `Options` (`afterAppend`, `afterDeleteCheck`, `afterLookup`, `afterTick`, `afterCompactCheck`, `afterCopy`, `afterSwap`, `afterSegmentHint`), so the engine's public API exposes none. The test options `ignoreHints` (§5.4 step 3) and `manualSegmentHints` (§5.8) are unexported for the same reason. The compactor receives `afterCopy`/`afterSwap` as the exported fields `AfterCopy`/`AfterSwap` of `compactor.Job`, because the engine lives in another package and could not set unexported ones; `compactor.Job` is internal, so they never reach a caller of `engine`. Each marks one point where another goroutine may interleave, and one deterministic test per hook pauses there.
+- Goroutines: accept loop, one per connection, fsync ticker (`sync=interval` only), compaction ticker, a running compaction, the segment hint writer (§5.8). Every one is tied to a `context.Context` and a `sync.WaitGroup`; `Close`/shutdown waits for all of them. No goroutine outlives its owner.
 - Shared flags (`closed`, compaction-running) and counters are `sync/atomic`.
 
 ## 7. Durability
@@ -306,6 +322,7 @@ All rules: **DD 2.7** (table, prefix bound, fsync points, fatal fsync). Where ea
 | truncated torn tail | §5.4 step 5 |
 | active segment before a merge commits | §5.5 step 3 (not under `always`) |
 | compaction output, hint | §5.5 steps 3–4 |
+| segment hint, before its rename | `Store.writeHintFile` (§3.2, §5.8) |
 | directory after create/rename/delete | `Store.syncDir` after each namespace change; every `Open` syncs the parent of each directory on the data directory's path (§5.4 step 1) |
 | Close | §5.7 |
 
@@ -485,6 +502,9 @@ Subtle values that an expectation depends on are written at the call site.
 4. Every data file's synced size equals its size (the test passes its `*simfs.SimFS`; no type assertion).
 5. `Stats().ReadOnly` equals `!Store.Writable()`.
 6. The file counters equal a recount from disk (`checkCounters`, DD 2.5).
+7. Before `Open`, recovery's read-only replay runs twice on the same directory, using its trusted hints and ignoring them, and gives the same KeyDir, file counters and `liveBytes` (`checkReplayBothWays`, DD 3.4 property 7).
+
+After the checks `reopen()` writes the hints of the segments `Open` queued, as the background writer would, so the test's next reopen loads them.
 
 The checker decodes with its own limit-free reader, independent of the production scanner's options.
 
@@ -497,7 +517,7 @@ The checker decodes with its own limit-free reader, independent of the productio
 
 ## 14. MVP boundaries
 
-**In scope:** everything in sections 3–13, including hint files, group commit and incremental compaction (DD v1.3), and hint files for sealed segments (DD v1.4, DD 2.2.3; built in group G11).
+**In scope:** everything in sections 3–13, including hint files, group commit and incremental compaction (DD v1.3), and hint files for sealed segments (DD v1.4, DD 2.2.3).
 
 **Out of scope (do not build):**
 - TTL; key listing or scans;
@@ -509,8 +529,8 @@ The checker decodes with its own limit-free reader, independent of the productio
 - a custom load generator (use `redis-benchmark`).
 
 **Known limitations accepted:**
-- Startup time is proportional to the data not covered by a trusted hint: the segment that is last in replay order, plus any sealed file whose hint is missing or rejected (until G11 ships segment hints, that is every segment).
-- With a trusted hint, damage inside its data file (a compaction output, or from G11 a sealed segment) is found by `Get` (`ErrCorrupt`), not by `Open` (DD 2.4.6).
+- Startup time is proportional to the data not covered by a trusted hint: the segment that is last in replay order, plus any sealed file whose hint is missing (not written yet) or rejected. Building KeyDir costs the same with or without hints, so with the data in the page cache hints save only about 10–15% (`BENCHMARKS.md`).
+- With a trusted hint, damage inside its data file (a compaction output or a sealed segment) is found by `Get` (`ErrCorrupt`), not by `Open` (DD 2.4.6).
 - `sync=always` throughput is bounded by the device's fsync latency, divided across each commit batch.
 - A full merge temporarily needs free disk space equal to the live data, and transient RAM for the pending list (roughly 48 bytes plus key per live key); a step needs at most `CompactMaxBytes` (or one file's size) of each.
 - A step whose window has no clean predecessors keeps the tombstones of current deletions (DD 2.5.2). They take disk space until a window with clean predecessors, or a full merge, covers them.

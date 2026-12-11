@@ -238,8 +238,11 @@ func (s *Store) seal(seg *segment, between func() error) error {
 // dir. Leaving the set before closing means a concurrent ReadAt either
 // finishes or gets ErrFileNotFound (ARCHITECTURE §6).
 //
-// A dropped compaction output loses its hint file too, if it has one
-// (DD 2.5.6).
+// A dropped file loses its hint file too, if it has one: an output's
+// (DD 2.5.6) or a segment's (DD 2.2.3.5). The order of the deletes does not
+// matter: recovery removes a hint without its data file and a data file
+// that a committed output supersedes (DD 2.4.2), so no crash point leaves
+// a hint trusted for a file that is gone.
 //
 // All IDs are checked first; an unknown or active ID changes nothing. After
 // that, close/remove errors are joined; a failed dir sync damages the Store.
@@ -250,10 +253,7 @@ func (s *Store) Drop(ids []uint32) error {
 	}
 	var errs []error
 	for _, seg := range dropped {
-		errs = append(errs, seg.close())
-		if seg.name.Kind == KindCompact {
-			errs = append(errs, s.removeHint(seg.name))
-		}
+		errs = append(errs, seg.close(), s.removeHint(seg.name))
 		if err := s.fsys.Remove(seg.path); err != nil {
 			errs = append(errs, fmt.Errorf("storage: remove %s: %w", seg.path, err))
 		}

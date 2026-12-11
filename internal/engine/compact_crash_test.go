@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,11 +29,14 @@ const tornWriteOffset = 10
 // its four segments roll to 6, reserving 5.
 const mergeOutputID = 5
 
-// crashPoint is one place to crash: before the nth call of op (counted from
-// the start of Compact), optionally tearing that call if it is a write.
+// crashPoint is one place to crash: before the nth call of op on file base
+// (counted from the start of Compact), optionally tearing that call if it
+// is a write. Counting per file keeps the point fixed when a call that
+// takes no effect, such as removing a segment hint that was never written
+// (DD 2.2.3.5), runs in between: SimFS logs only calls that took effect.
 type crashPoint struct {
 	op   simfs.Op
-	n    int    // 1-based call number of op
+	n    int    // 1-based number of the call of op on base
 	base string // the file the reference run's call touched
 	torn bool
 }
@@ -53,11 +57,15 @@ type crashMerge struct {
 	setup   func(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history)
 	run     func(e *Engine) error
 	hintTmp string
+	// dropsSegmentHints: the inputs have segment hints, which the merge
+	// deletes with them (DD 2.2.3.5, DD 2.5.6).
+	dropsSegmentHints bool
 }
 
-// crashMerges are the two windows of scenario 2: a full merge, and a step
-// on a middle window with older and newer files outside it, the older ones
-// holding stale PUTs of keys deleted in the window (DD 3.3).
+// crashMerges are the merges of scenario 2: a full merge, a step on a
+// middle window with older and newer files outside it, the older ones
+// holding stale PUTs of keys deleted in the window (DD 3.3), and a full
+// merge whose inputs have segment hints, deleted with them (DD 2.2.3.5).
 func crashMerges(t *testing.T) []crashMerge {
 	full := crashMerge{
 		name: "full merge",
@@ -95,7 +103,19 @@ func crashMerges(t *testing.T) []crashMerge {
 	require.False(t, job.CleanPredecessors, "the oldest file holds stale PUTs")
 	require.NoError(t, e.Close())
 	step.hintTmp = job.OutputName().WithKind(storage.KindHintTmp).String()
-	return []crashMerge{full, step}
+	hinted := crashMerge{
+		name: "full merge of hinted segments",
+		setup: func(t *testing.T, fsys *simfs.SimFS, opts Options) (*Engine, *history) {
+			e, h := full.setup(t, fsys, opts)
+			writeSegmentHints(t, e)
+			require.NotEmpty(t, segmentHintFiles(t, fsys, testDir))
+			return e, h
+		},
+		run:               full.run,
+		hintTmp:           full.hintTmp,
+		dropsSegmentHints: true,
+	}
+	return []crashMerge{full, step, hinted}
 }
 
 // crashPoints runs one reference merge and returns a crash point before
@@ -109,13 +129,13 @@ func crashPoints(t *testing.T, m crashMerge) []crashPoint {
 	mark := len(fsys.Log())
 	require.NoError(t, m.run(e))
 
-	seen := make(map[simfs.Op]int)
+	seen := make(map[string]int)
 	var points []crashPoint
 	for _, entry := range fsys.Log()[mark:] {
 		fields := strings.Fields(entry)
 		op := simfs.Op(fields[0])
-		seen[op]++
-		p := crashPoint{op: op, n: seen[op], base: fields[1]}
+		seen[fields[0]+" "+fields[1]]++
+		p := crashPoint{op: op, n: seen[fields[0]+" "+fields[1]], base: fields[1]}
 		points = append(points, p)
 		if op == simfs.OpWrite {
 			p.torn = true
@@ -133,24 +153,32 @@ func crashPoints(t *testing.T, m crashMerge) []crashPoint {
 	for _, op := range []simfs.Op{simfs.OpCreate, simfs.OpWrite, simfs.OpSync, simfs.OpClose, simfs.OpRename} {
 		require.True(t, hintSteps[op], "no crash point at %s of the hint", op)
 	}
+	if m.dropsSegmentHints {
+		removes := slices.ContainsFunc(points, func(p crashPoint) bool {
+			name, ok, err := storage.ParseFileName(p.base)
+			return p.op == simfs.OpRemove && err == nil && ok && name.Kind == storage.KindSegmentHint
+		})
+		require.True(t, removes, "no crash point between the removes of the inputs' segment hints")
+	}
 	return points
 }
 
-// armCrash crashes fsys at p: the nth call of p.op crashes the FS before it
-// takes effect, or, if torn, applies part of the write and then crashes.
-// fired reports whether it happened.
+// armCrash crashes fsys at p: the nth call of p.op on p.base crashes the
+// FS before it takes effect, or, if torn, applies part of the write and
+// then crashes. fired reports whether it happened.
 func armCrash(t *testing.T, fsys *simfs.SimFS, p crashPoint) (fired func() bool) {
 	t.Helper()
 	calls, hit := 0, false
 	var hook func(name string)
 	hook = func(name string) {
-		calls++
+		if filepath.Base(name) == p.base {
+			calls++
+		}
 		if calls < p.n {
 			fsys.OnNext(p.op, hook)
 			return
 		}
 		hit = true
-		assert.Equal(t, p.base, filepath.Base(name), "the replay reached a different file than the reference run")
 		if p.torn {
 			fsys.TearAt(fsys.BytesWritten() + tornWriteOffset)
 			return
@@ -192,8 +220,10 @@ func restartModes() []struct {
 }
 
 // TestCrash_InterruptedCompaction (DD 3.3 scenario 2; DD 2.4.2, DD 2.5.2,
-// DD 2.5.3, DD 2.5.4, DD 2.5.6, DD 2.5.7, DD 2.7.2): for a full merge and
-// for a step on a middle window, at every write, sync, rename, remove
+// DD 2.5.3, DD 2.5.4, DD 2.5.6, DD 2.5.7, DD 2.7.2, DD 2.2.3.5): for a full
+// merge, a step on a middle window and a full merge of hinted segments
+// (whose hints must never be trusted once their segment is gone), at
+// every write, sync, rename, remove
 // (including between the window's deletions) and other logged step, hint
 // writing included, and after the last step, crash there and restart three
 // ways. The recovered engine equals the model, no deleted key comes back,

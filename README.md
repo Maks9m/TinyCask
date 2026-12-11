@@ -2,7 +2,7 @@
 
 A small key-value database in Go, built the way [Bitcask](https://riak.com/assets/bitcask-intro.pdf) is: every write is appended to a log file on disk, and a hash map in memory remembers where the newest value of each key lives. It speaks a subset of the Redis protocol (RESP2), so `redis-cli` and `redis-benchmark` work as clients.
 
-The runtime code uses only the Go standard library. Three extensions go beyond the basic Bitcask design: **hint files** for fast startup, **group commit** that shares one `fsync` among concurrent writers, and **incremental compaction** that reclaims space in bounded steps.
+The runtime code uses only the Go standard library. Four extensions go beyond the basic Bitcask design: **hint files** for fast startup, **group commit** that shares one `fsync` among concurrent writers, **incremental compaction** that reclaims space in bounded steps, and **hint files for sealed segments**, written in the background, so startup reads in full only the newest segment.
 
 ## How it works, interactively
 
@@ -20,7 +20,7 @@ The explainer walks through the whole design: the record format byte by byte, cr
 - **KeyDir.** An in-memory hash map from each key to the file and offset of its newest record. A GET is one map lookup and one disk read.
 - **Segments.** The log is split into files of up to 64 MiB. A full file is synced, sealed and never written again.
 - **Compaction.** A merge copies only the live records of sealed files into a new file and deletes the old ones, so overwritten and deleted data stops taking disk space. A full merge covers every sealed file; a step covers a bounded run of adjacent files with the most garbage. The merge writes a hint file next to its output.
-- **Crash recovery.** On startup the files are replayed in order to rebuild KeyDir, using a compaction output's hint file instead of the data when the hint can be trusted. A record torn by a crash at the end of the newest file is cut off; damage anywhere else stops the database from opening rather than silently losing data.
+- **Crash recovery.** On startup the files are replayed in order to rebuild KeyDir, using a file's hint file instead of its data when the hint can be trusted. Every sealed file has one: a merge writes the hint of its output, and a background writer writes the hint of each segment once it is sealed. The newest segment is always read in full. A record torn by a crash at the end of the newest file is cut off; damage anywhere else stops the database from opening rather than silently losing data.
 
 The trade-off: every key must fit in RAM, and there are no range queries.
 
@@ -120,8 +120,8 @@ Tools: `golangci-lint` v2 for `make lint`, and `go install github.com/go-gremlin
 
 - Every key must fit in RAM: about 117 bytes per 16-byte key, measured (see [BENCHMARKS.md](BENCHMARKS.md)).
 - No range queries, key listing, TTL, transactions or multi-key commands.
-- Startup time grows with the data not covered by a trusted hint file: every regular segment, plus any compaction output whose hint is missing or rejected.
-- With a trusted hint, damage inside a compaction output is found by `GET` (`corrupt`), not at startup.
+- Startup time grows with the data not covered by a trusted hint file: the newest segment, plus any sealed file whose hint is missing (not written yet) or rejected. With the data in the page cache, hints save only about 10–15% of startup time, because building the in-memory index dominates (see [BENCHMARKS.md](BENCHMARKS.md)).
+- With a trusted hint, damage inside a sealed file is found by `GET` (`corrupt`), not at startup.
 - `sync=always` throughput is bounded by the device's `fsync` latency, shared across each commit batch.
 - A full merge needs free disk space equal to the live data; a step needs at most its window's size (`CompactMaxBytes`, 256 MiB by default).
 - Corruption that is not a torn tail stops the database from opening; there is no salvage mode.

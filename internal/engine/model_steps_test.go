@@ -86,6 +86,7 @@ func (r *modelRun) open(powerLoss bool) {
 	opts := r.drawOptions()
 	r.e = nil
 	if rapid.IntRange(0, 3).Draw(r.t, "faulty open") == 0 {
+		checkReplayBothWays(r.tb, r.fsys, testDir, opts)
 		before := snapshot(r.tb, r.fsys, testDir)
 		op := rapid.SampledFrom(openOps).Draw(r.t, "open fault op")
 		r.fsys.FailNth(op, rapid.IntRange(1, 4).Draw(r.t, "open fault call"), nil)
@@ -97,6 +98,7 @@ func (r *modelRun) open(powerLoss bool) {
 		}
 	}
 	if r.e == nil {
+		checkReplayBothWays(r.tb, r.fsys, testDir, opts)
 		before := snapshot(r.tb, r.fsys, testDir)
 		e, err := Open(r.fsys, testDir, opts)
 		require.NoError(r.t, err)
@@ -127,8 +129,10 @@ func (r *modelRun) steps() (crashed bool) {
 	// so a run usually gets well past its first roll before one.
 	for range n {
 		switch k := rapid.IntRange(0, 39).Draw(r.t, "step"); {
-		case k < 20:
+		case k < 18:
 			r.write(noFault)
+		case k < 20:
+			r.segmentHints(k == 19)
 		case k < 23:
 			r.doTick(false)
 		case k < 27:
@@ -295,6 +299,30 @@ func (r *modelRun) faultyGet() {
 		return
 	}
 	requireTranslatedIO(r.tb, err, simfs.ErrInjected)
+}
+
+// hintWriterOps are the calls the segment hint writer makes (DD 2.2.3).
+var hintWriterOps = []simfs.Op{
+	simfs.OpReadAt, simfs.OpCreate, simfs.OpWrite, simfs.OpSync, simfs.OpClose, simfs.OpRename, simfs.OpSyncDir,
+}
+
+// segmentHints runs the segment hint writer over every queued segment, as
+// the background writer would, failing one of its calls if faulty. A hint
+// never changes the data (DD 2.2.3.4), so the model only learns whether a
+// failed fsync made the engine read-only (DD 2.7.3). A read-only engine
+// writes no hint, so its fault never fires.
+func (r *modelRun) segmentHints(faulty bool) {
+	if !faulty {
+		writeSegmentHints(r.tb, r.e)
+		return
+	}
+	op := rapid.SampledFrom(hintWriterOps).Draw(r.t, "hint fault op")
+	r.fsys.FailNth(op, 1, nil)
+	writeSegmentHints(r.tb, r.e)
+	fired := r.disarmFired([]simfs.Op{op})[op]
+	if fired && (op == simfs.OpSync || op == simfs.OpSyncDir) {
+		r.m.readOnly = true
+	}
 }
 
 // doTick delivers one interval tick, failing its fsync if faulty. A

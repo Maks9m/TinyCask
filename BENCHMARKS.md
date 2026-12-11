@@ -79,6 +79,22 @@ The DD sets no number here, only the comparison. Hints are **16% faster**, much 
 - The data file was just written and sits in the page cache, so the full scan reads from memory at memory speed. A cold start after a reboot would favour hints far more; this benchmark does not measure that.
 - Hint replay allocates twice per key against once for the scan, so KeyDir building, not I/O, dominates both runs. Trimming that allocation is a possible improvement; it is not part of G9.
 
+### Segment hint files
+
+Recorded for group G11 on 2026-12-11, same setup. `BenchmarkOpen/segment-hints` and `BenchmarkOpen/segment-scan`: `Open` of 1,000,000 keys (279 MiB) in five 64 MiB segments with no merge. The engine that wrote the data also wrote the hints of the four sealed segments (DD 2.2.3), so the fifth segment, active when it closed, has no hint and is last in replay order: `Open` with hints reads it in full (23 MiB, 8% of the data), as a restart after writing would. Mean of 10 runs:
+
+| | Time per Open | Allocated per Open |
+| --- | ---: | ---: |
+| from segment hints | 322 ms | 489 MB, 1.9 M allocations |
+| full scan (`ignoreHints`) | 362 ms | 217 MB, 1.0 M allocations |
+
+DD 4.1 target "with segment hints `Open` reads only the last segment in full, and takes at most half the time": the first half is **met** (the four hinted segments are not read, which `TestSegmentHint_StartupReadsHintsNotSegments` checks); the time target is **not met**: hints are **11% faster**, not 2×. A CPU profile of the `Open` loop shows why, and it is the same as for the compaction hint above:
+
+- About 60% of `Open`'s CPU is inserting a million keys into the KeyDir map, which both paths do; reading is a small share because the segments were just written and sit in the page cache. A cold start after a reboot would favour hints far more; this benchmark does not measure that.
+- Hint replay keeps every entry aside until the whole hint is trusted (DD 2.4.6) and clones each key, so it allocates more than twice what the scan does, and the extra garbage collection takes back part of what the shorter reads save.
+
+Making hint replay allocate less, and sizing the KeyDir map from the hint's entry count, are possible improvements; they change the reading path of G6, not the segment hints this group adds, so they are left out of G11.
+
 ### Incremental compaction
 
 `BenchmarkCompactStepVsFull`: the same data for both modes, rebuilt for each of 3 runs (the table shows the last run's figures; the time per merge is the mean of the 3): 199 MiB in 17 files (12.5 MiB segments), 50% garbage, spread unevenly (old files about a quarter garbage, newer files mostly superseded updates of a hot tenth of the keys). `CompactMaxBytes` is 50 MiB. Steps run until none is admissible; four clients keep up a light 90% GET / 10% PUT load during the merge.

@@ -77,6 +77,10 @@ type Options struct {
 	// alone, so tests can compare a KeyDir built from hints with one built
 	// by a full scan (DD 3.4, property 7).
 	ignoreHints bool
+	// manualSegmentHints starts no hint writer goroutine: segments are
+	// still queued, and a test writes their hints on its own goroutine
+	// (writeSegmentHints), so fault injection by call count stays exact.
+	manualSegmentHints bool
 
 	// Test hooks (ARCHITECTURE §6): each marks one point where another
 	// goroutine may interleave, so a test can pause there. All default to
@@ -101,6 +105,9 @@ type Options struct {
 	// afterSwap runs in a compaction after the KeyDir swap, before the
 	// inputs are dropped; no engine lock is held.
 	afterSwap func()
+	// afterSegmentHint runs in the hint writer after each segment hint it
+	// tried, written or not; no engine lock is held. Tests wait on it.
+	afterSegmentHint func()
 }
 
 // compactDefaults fills and checks the compaction trigger's fields.
@@ -175,7 +182,7 @@ func (o Options) withDefaults() (Options, error) {
 	}
 	hooks := []*func(){
 		&o.afterTick, &o.afterCompactCheck, &o.afterAppend, &o.afterDeleteCheck,
-		&o.afterLookup, &o.afterCopy, &o.afterSwap,
+		&o.afterLookup, &o.afterCopy, &o.afterSwap, &o.afterSegmentHint,
 	}
 	for _, hook := range hooks {
 		if *hook == nil {
