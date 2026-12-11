@@ -43,10 +43,14 @@ type Engine struct {
 	liveBytes atomic.Int64
 	diskBytes atomic.Int64
 
-	// bgCancel stops the sync ticker goroutine; bg waits for it (ARCHITECTURE §6).
+	// bgCancel stops the background goroutines (sync ticker, compaction
+	// trigger, segment hint writer); bg waits for them (ARCHITECTURE §6).
 	// Set by Open, used only by Close.
 	bgCancel context.CancelFunc
 	bg       sync.WaitGroup
+
+	// segmentHints queues sealed segments for the hint writer (DD 2.2.3).
+	segmentHints *segmentHintQueue
 
 	// compacting is the single-flight flag of Compact (ARCHITECTURE §5.5).
 	compacting atomic.Bool
@@ -111,6 +115,8 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 		store:  storage.NewStore(fsys, dir),
 		keydir: index.New(),
 		files:  make(counterSet),
+
+		segmentHints: newSegmentHintQueue(),
 	}
 	if err = e.recover(fsys); err != nil {
 		// Translate before the cleanup, which cannot change what failed.

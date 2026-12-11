@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io/fs"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Maks9m/TinyCask/internal/index"
 	"github.com/Maks9m/TinyCask/internal/storage"
 	"github.com/Maks9m/TinyCask/internal/vfs"
 	"github.com/Maks9m/TinyCask/internal/vfs/simfs"
@@ -52,15 +55,26 @@ func testClock() time.Time { return time.Unix(1_700_000_000, 0) }
 type limits struct{ key, value uint32 }
 
 // testOptions keeps the default SyncInterval policy but with a ticker that
-// never fires, so no test depends on wall-clock time.
+// never fires, so no test depends on wall-clock time. The segment hint
+// writer (DD 2.2.3) runs only when a test calls writeSegmentHints, so a
+// fault armed by call count hits the call the test means.
 func testOptions(lim limits) Options {
 	return Options{
-		MaxSegmentSize: testSegmentSize,
-		MaxKeySize:     lim.key,
-		MaxValueSize:   lim.value,
-		Now:            testClock,
-		newTicker:      silentTicker,
+		MaxSegmentSize:     testSegmentSize,
+		MaxKeySize:         lim.key,
+		MaxValueSize:       lim.value,
+		Now:                testClock,
+		newTicker:          silentTicker,
+		manualSegmentHints: true,
 	}
+}
+
+// writeSegmentHints writes the hint of every segment queued so far on the
+// test's goroutine, as the background writer would (DD 2.2.3).
+func writeSegmentHints(tb testing.TB, e *Engine) {
+	tb.Helper()
+	e.writeSegmentHints(tb.Context())
+	require.Zero(tb, e.segmentHints.len(), "every queued segment was tried")
 }
 
 // silentTicker is a tickerFunc whose channel never delivers.
@@ -96,8 +110,15 @@ func openSim(tb testing.TB) (*Engine, *simfs.SimFS) {
 //
 // sim is the test's SimFS for check 4; pass nil on OSFS, which cannot report
 // a synced size.
+//
+// Before Open, checkReplayBothWays replays the directory with and without
+// its hint files and requires the same result (DD 3.4, property 7). After
+// the checks, the hints of the segments Open queued are written, as the
+// background writer would (DD 2.2.3.1), so the next reopen of the test
+// loads them.
 func reopen(tb testing.TB, fsys vfs.FS, sim *simfs.SimFS, dir string, opts Options) *Engine {
 	tb.Helper()
+	checkReplayBothWays(tb, fsys, dir, opts)
 	before := snapshot(tb, fsys, dir)
 	e, err := Open(fsys, dir, opts)
 	require.NoError(tb, err)
@@ -110,7 +131,91 @@ func reopen(tb testing.TB, fsys vfs.FS, sim *simfs.SimFS, dir string, opts Optio
 		checkSynced(tb, sim, fsys, dir)
 	}
 	checkReadOnlyOwner(tb, e)
+	if opts.manualSegmentHints {
+		writeSegmentHints(tb, e)
+	}
 	return e
+}
+
+// replayed is what recovery's read-only phase built for a set of keys.
+type replayed struct {
+	keydir    map[string]index.Entry
+	counters  map[uint32]fileCounters
+	liveBytes int64
+}
+
+// checkReplayBothWays runs recovery's read-only phase (plan and replay,
+// ARCHITECTURE §5.4 steps 2–3) on dir twice, using its trusted hint files
+// and ignoring them, and requires the same KeyDir, file counters and
+// liveBytes (DD 2.4.3, DD 2.4.6, DD 3.4 property 7). The phase changes
+// nothing on disk, so both runs see the same directory. A directory Open
+// would reject, or that does not exist yet, is left to Open.
+func checkReplayBothWays(tb testing.TB, fsys vfs.FS, dir string, opts Options) {
+	tb.Helper()
+	keys := diskKeys(tb, fsys, dir)
+	fromHints, ok := replayOnly(tb, fsys, dir, opts, false, keys)
+	if !ok {
+		return
+	}
+	fromScan, ok := replayOnly(tb, fsys, dir, opts, true, keys)
+	require.True(tb, ok, "a full scan failed where the replay with hints did not")
+	assert.Equal(tb, fromScan.keydir, fromHints.keydir, "KeyDir from hints vs full scan")
+	assert.Equal(tb, fromScan.counters, fromHints.counters, "file counters from hints vs full scan (DD 2.5)")
+	assert.Equal(tb, fromScan.liveBytes, fromHints.liveBytes, "liveBytes from hints vs full scan")
+}
+
+// replayOnly plans and replays dir into a fresh engine that opens no Store
+// and takes no lock, and returns the entries of keys. ok is false if the
+// directory cannot be listed or the replay fails.
+func replayOnly(tb testing.TB, fsys vfs.FS, dir string, opts Options, ignoreHints bool,
+	keys []string,
+) (replayed, bool) {
+	tb.Helper()
+	o, err := opts.withDefaults()
+	require.NoError(tb, err)
+	o.ignoreHints = ignoreHints
+	e := &Engine{dir: dir, opts: o, keydir: index.New(), files: make(counterSet), segmentHints: newSegmentHintQueue()}
+	plan, err := e.planDir(fsys)
+	if err != nil {
+		return replayed{}, false
+	}
+	if _, err = e.replay(fsys, plan); err != nil {
+		return replayed{}, false
+	}
+	out := replayed{keydir: make(map[string]index.Entry), counters: e.files.snapshot(), liveBytes: e.liveBytes.Load()}
+	for _, key := range keys {
+		if entry, ok := e.keydir.Get([]byte(key)); ok {
+			out.keydir[key] = entry
+		}
+	}
+	return out, true
+}
+
+// diskKeys returns every key of every record in dir's data files, decoded
+// with checkerDecode up to the first record that does not decode.
+func diskKeys(tb testing.TB, fsys vfs.FS, dir string) []string {
+	tb.Helper()
+	names, err := fsys.List(dir)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for _, base := range names {
+		name, ok, err := storage.ParseFileName(base)
+		if err != nil || !ok || !name.Readable() {
+			continue
+		}
+		data := readFile(tb, fsys, filepath.Join(dir, base))
+		for off := 0; off < len(data); {
+			rec, ok := checkerDecode(data, off)
+			if !ok {
+				break
+			}
+			seen[string(rec.key)] = true
+			off += rec.size
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // checkReadOnlyOwner is ARCHITECTURE §13 item 5: Stats().ReadOnly equals
@@ -348,14 +453,30 @@ func maxDataID(tb testing.TB, fsys vfs.FS, dir string) uint32 {
 func dataFiles(tb testing.TB, fsys vfs.FS, dir string) []string {
 	tb.Helper()
 	return filesOfKind(tb, fsys, dir, func(k storage.FileKind) bool {
-		return k != storage.KindHint && k != storage.KindHintTmp
+		return k != storage.KindHint && k != storage.KindHintTmp &&
+			k != storage.KindSegmentHint && k != storage.KindSegmentHintTmp
 	})
 }
 
-// hintFiles returns the finished hint files in dir.
+// hintFiles returns the finished hint files of compaction outputs in dir.
 func hintFiles(tb testing.TB, fsys vfs.FS, dir string) []string {
 	tb.Helper()
 	return filesOfKind(tb, fsys, dir, func(k storage.FileKind) bool { return k == storage.KindHint })
+}
+
+// listRecovered lists dir without segment hints: what recovery left, for
+// tests whose reopen then had the hint writer add seg_<id>.hint files
+// (DD 2.2.3.1).
+func listRecovered(tb testing.TB, fsys vfs.FS, dir string) []string {
+	tb.Helper()
+	hints := segmentHintFiles(tb, fsys, dir)
+	return slices.DeleteFunc(mustList(tb, fsys, dir), func(n string) bool { return slices.Contains(hints, n) })
+}
+
+// segmentHintFiles returns the finished segment hints in dir (DD 2.2.3).
+func segmentHintFiles(tb testing.TB, fsys vfs.FS, dir string) []string {
+	tb.Helper()
+	return filesOfKind(tb, fsys, dir, func(k storage.FileKind) bool { return k == storage.KindSegmentHint })
 }
 
 func filesOfKind(tb testing.TB, fsys vfs.FS, dir string, keep func(storage.FileKind) bool) []string {

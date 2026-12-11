@@ -35,15 +35,20 @@ func (e *Engine) reserveIDLocked() (uint32, error) {
 // rollLocked seals the active segment and makes the next free ID the active
 // segment (ARCHITECTURE §5.6). The ID is taken only if the roll succeeds: a
 // roll that failed while the store stays writable created no file, so the
-// next roll may use the same ID. e.mu must be held.
+// next roll may use the same ID. The segment the roll sealed is queued for
+// the hint writer (DD 2.2.3.1); queueing never blocks. e.mu must be held.
 func (e *Engine) rollLocked() error {
 	id, err := e.peekIDLocked()
 	if err != nil {
 		return err
 	}
+	sealed, _, hadActive := e.store.Active()
 	if err = e.store.Roll(id); err != nil {
 		return err
 	}
 	e.nextID++
+	if hadActive {
+		e.segmentHints.push(sealed)
+	}
 	return nil
 }

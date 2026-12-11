@@ -73,7 +73,7 @@ func requireMiddleWindowState(tb testing.TB, sim *simfs.SimFS, e *Engine) {
 	require.ErrorIs(tb, err, ErrKeyNotFound, "the kept tombstone stops d1 from coming back")
 	assert.Equal(tb, []string{
 		lockFileName, compact(2, 3, 9).String(), seg(1).String(), seg(4).String(), seg(10).String(),
-	}, mustList(tb, sim, testDir))
+	}, listRecovered(tb, sim, testDir))
 }
 
 // TestRecover_MiddleWindowTakesItsPlace (DD 2.1 Storage item 8, DD 2.4.2,

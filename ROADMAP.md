@@ -456,7 +456,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 -run 'ParseConfig|Translate|UnusableDirectory|FailedWrite' ./cmd/tinycask/ ./internal/engine/ ./internal/server/`
 
 ## G11 — Hint files for sealed segments, the fourth extension (4 h, may take two sessions)
-- [ ] Done
+- [x] Done
 - **Branch:** `feature/segment-hints`
 - **Goal:** `Open` reads a trusted hint for every sealed segment and scans only the data no hint covers, which removes the known limitation "startup time is proportional to the data not covered by a trusted hint" (ARCHITECTURE §14). It is also the genuine core work that takes the core to ≥ 3,000 lines; never pad code to reach the number.
 - **Read first:** DD v1.4 as written in G10 (1.2, 2.2.2, 2.4.6, 2.5.4, 2.7.2, 4.1, 4.4); ARCHITECTURE §3.2, §3.3, §5.4, §5.5, §5.6, §6, §7.

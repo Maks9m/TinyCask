@@ -126,10 +126,11 @@ func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 		if !ok {
 			continue
 		}
-		require.NotContains(tb, []storage.FileKind{storage.KindCompactTmp, storage.KindHintTmp}, name.Kind,
-			"%s survived recovery", base)
+		require.NotContains(tb, []storage.FileKind{
+			storage.KindCompactTmp, storage.KindHintTmp, storage.KindSegmentHintTmp,
+		}, name.Kind, "%s survived recovery", base)
 		switch name.Kind {
-		case storage.KindHint:
+		case storage.KindHint, storage.KindSegmentHint:
 			hints = append(hints, name)
 			continue
 		case storage.KindCompact:
@@ -137,8 +138,14 @@ func checkerFiles(tb testing.TB, fsys vfs.FS, dir string) []storage.FileName {
 		}
 		files = append(files, name)
 	}
+	// Restated, not storage.FileName.DataFile: a hint names its data file
+	// by the same numbers and the matching kind (DD 2.2.2, DD 2.2.3).
 	for _, h := range hints {
-		require.Contains(tb, files, h.WithKind(storage.KindCompact), "%s survived recovery without its data file", h)
+		data := h.WithKind(storage.KindCompact)
+		if h.Kind == storage.KindSegmentHint {
+			data = h.WithKind(storage.KindSegment)
+		}
+		require.Contains(tb, files, data, "%s survived recovery without its data file", h)
 	}
 	for _, f := range files {
 		for _, c := range outputs {
@@ -280,7 +287,8 @@ func checkRemovedRanges(tb testing.TB, before, after map[string]string) {
 			// A hint holds no data, so recovery may drop any hint it does
 			// not trust (DD 2.4.6), as well as *.tmp and superseded files.
 			removable := isData && (name.Kind == storage.KindCompactTmp || name.Kind == storage.KindHintTmp ||
-				name.Kind == storage.KindHint || superseded(name))
+				name.Kind == storage.KindHint || name.Kind == storage.KindSegmentHint ||
+				name.Kind == storage.KindSegmentHintTmp || superseded(name))
 			assert.True(tb, removable, "recovery deleted %s, which is neither *.tmp, a hint nor superseded", base)
 			continue
 		}

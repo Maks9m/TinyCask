@@ -58,6 +58,9 @@ func (e *Engine) startBackground() {
 		ticks, stop := e.opts.newCompactTicker(e.opts.CompactInterval)
 		e.bg.Go(func() { e.compactLoop(ctx, ticks, stop) })
 	}
+	if !e.opts.manualSegmentHints {
+		e.bg.Go(func() { e.segmentHintLoop(ctx) })
+	}
 }
 
 // stopBackground cancels and waits for the goroutines. Call without e.mu (a

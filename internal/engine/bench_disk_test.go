@@ -24,7 +24,9 @@ import (
 const mergeLoadClients = 4
 
 // BenchmarkOpen: DD 4.1 "Hint-файли": Open of -bench-keys keys after a
-// merge, from the hint file and by a full scan; and DD 4.3: the heap the
+// merge, from the hint file and by a full scan; DD 4.1 "Hint-файли
+// сегментів": the same keys in sealed segments, from segment hints and by
+// a full scan (openSegments); and DD 4.3: the heap the
 // opened engine holds (KeyDir and file counters), against the formula
 // N × (key + 48 bytes).
 func BenchmarkOpen(b *testing.B) {
@@ -51,6 +53,8 @@ func BenchmarkOpen(b *testing.B) {
 		})
 	}
 
+	openSegments(b, keys)
+
 	b.Run("memory", func(b *testing.B) {
 		var held uint64
 		for b.Loop() {
@@ -67,6 +71,43 @@ func BenchmarkOpen(b *testing.B) {
 		b.ReportMetric(float64(held)/float64(keys), "heap-B/key")
 		b.ReportMetric(float64(keys*(benchKeySize+48))/(1<<20), "formula-MiB")
 	})
+}
+
+// openSegments is DD 4.1 "Hint-файли сегментів": Open of keys keys held in
+// sealed segments with no merge, from the segment hints (DD 2.2.3) and by
+// a full scan. The hints are written by the engine that wrote the data,
+// so the segment that was active then has none and stays last in replay
+// order: each Open reads it in full, as a restart after writing would.
+// Each Open of the loop adds one empty active segment and queues none of
+// it for a hint (manualSegmentHints), so the directory barely changes.
+func openSegments(b *testing.B, keys int) {
+	b.Helper()
+	dir := b.TempDir()
+	opts := benchOptions()
+	opts.manualSegmentHints = true
+	e, err := Open(vfs.OSFS{}, dir, opts)
+	require.NoError(b, err)
+	fillBench(b, e, keys)
+	e.writeSegmentHints(context.Background())
+	require.NoError(b, e.Close())
+	hints := segmentHintFiles(b, vfs.OSFS{}, dir)
+	require.Len(b, hints, len(dataFiles(b, vfs.OSFS{}, dir))-1, "every sealed segment has a hint")
+	b.Logf("segments: %d keys, %d MiB in %d segments, %d hints",
+		keys, totalFileSize(b, vfs.OSFS{}, dir)>>20, len(hints)+1, len(hints))
+
+	for _, c := range []struct {
+		name   string
+		ignore bool
+	}{{"segment-hints", false}, {"segment-scan", true}} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			o := opts
+			o.ignoreHints = c.ignore
+			for b.Loop() {
+				openAndCheck(b, dir, o, keys)
+			}
+		})
+	}
 }
 
 // openAndCheck opens dir, checks that every key is back and closes it.

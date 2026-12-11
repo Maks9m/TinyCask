@@ -125,7 +125,7 @@ func TestRecover_DeletesTmpFiles(t *testing.T) {
 
 	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assertValue(t, e, "a", "1")
-	assert.Equal(t, []string{lockFileName, seg(1).String(), seg(6).String()}, mustList(t, fsys, testDir))
+	assert.Equal(t, []string{lockFileName, seg(1).String(), seg(6).String()}, listRecovered(t, fsys, testDir))
 }
 
 // TestRecover_SupersedeRule (DD 2.4.2): an output supersedes every file
@@ -148,7 +148,7 @@ func TestRecover_SupersedeRule(t *testing.T) {
 	e := reopen(t, fsys, fsys, testDir, testOptions(limits{}))
 	assert.Equal(t, []string{
 		lockFileName, compact(1, 4, 5).String(), seg(6).String(), seg(7).String(), seg(8).String(),
-	}, mustList(t, fsys, testDir), "every file inside [1, 4] must be deleted")
+	}, listRecovered(t, fsys, testDir), "every file inside [1, 4] must be deleted")
 	assertValue(t, e, "a", "a7")
 	assertValue(t, e, "keep", "k6")
 	for _, gone := range []string{"b", "old", "resurrect"} {

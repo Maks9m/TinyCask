@@ -28,14 +28,15 @@ func propKeyDir(e *Engine) (map[string]index.Entry, int64) {
 }
 
 // TestProperty_HintKeyDirEqualsFullScan is DD 3.4 property 7 (DD 2.2.2,
-// DD 2.4.6): on random
-// histories of PUT, DELETE, full merges and merges of random windows over
-// several runs (so several outputs, some holding tombstones), the KeyDir
-// and file counters Open builds from hint files equal the ones a full scan
-// builds (option ignoreHints), and Get agrees with the model. Some runs
-// flip a random byte of a hint first, which must reject it and still give
-// the same KeyDir. The crash at every step of hint writing is
-// TestCrash_InterruptedCompaction.
+// DD 2.2.3, DD 2.4.6): on random histories of PUT, DELETE, full merges and
+// merges of random windows over several runs (so several outputs, some
+// holding tombstones), with segment hints written at random points (so
+// some merges drop hinted segments), the KeyDir and file counters Open
+// builds from hint files of both kinds equal the ones a full scan builds
+// (option ignoreHints), and Get agrees with the model. Some runs flip a
+// random byte of a hint of either kind first, which must reject it and
+// still give the same KeyDir. The crash at every step of hint writing is
+// TestCrash_InterruptedCompaction and TestCrash_SegmentHintWrite.
 func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
@@ -48,6 +49,9 @@ func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 			e, err := Open(fsys, testDir, opts)
 			require.NoError(rt, err)
 			ops = append(ops, drawHistory(rt, e)...)
+			if rapid.Bool().Draw(rt, "segment hints before the merge") {
+				writeSegmentHints(tb, e) // the merge then drops hinted inputs
+			}
 			switch rapid.IntRange(0, 2).Draw(rt, "merge") {
 			case 1:
 				require.NoError(rt, e.Compact(context.Background()), "run %d", run)
@@ -58,8 +62,12 @@ func TestProperty_HintKeyDirEqualsFullScan(t *testing.T) {
 					require.NoError(rt, err, "run %d: window %v", run, ids)
 				}
 			}
+			if rapid.Bool().Draw(rt, "segment hints after the merge") {
+				writeSegmentHints(tb, e)
+			}
 			require.NoError(rt, e.Close())
-			if hints := hintFiles(tb, fsys, testDir); len(hints) > 0 && rapid.Bool().Draw(rt, "damage hint") {
+			hints := append(hintFiles(tb, fsys, testDir), segmentHintFiles(tb, fsys, testDir)...)
+			if len(hints) > 0 && rapid.Bool().Draw(rt, "damage hint") {
 				hint := hints[rapid.IntRange(0, len(hints)-1).Draw(rt, "damaged hint")]
 				size := int64(len(readFile(tb, fsys, filepath.Join(testDir, hint))))
 				flipByte(tb, fsys, testDir, hint, drawIndex(rt, size, "hint byte"))

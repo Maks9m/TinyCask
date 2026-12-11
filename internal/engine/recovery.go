@@ -17,6 +17,18 @@ type tailCut struct {
 	size   int64 // size before the cut
 }
 
+// replayResult is what replaying the plan decided, before anything on disk
+// changes.
+type replayResult struct {
+	cut *tailCut // torn tail of the last file, or nil
+	// rejected: hints that failed a trust rule (DD 2.4.6), and the hint of
+	// a last segment whose tail is cut. All are removed with the plan's.
+	rejected []storage.FileName
+	// needHint: sealed segments that end recovery without a hint file;
+	// the hint writer gets them once the engine runs (DD 2.2.3.1).
+	needHint []uint32
+}
+
 // recover rebuilds KeyDir and counters and creates the active segment
 // (ARCHITECTURE §5.4). Runs inside Open before sharing, so no writer lock.
 //
@@ -25,41 +37,20 @@ type tailCut struct {
 // repair the tail, register files, create the active segment. Each step is
 // idempotent, so after an I/O error the next Open finishes the job.
 func (e *Engine) recover(fsys vfs.FS) error {
-	names, err := fsys.List(e.dir)
+	plan, err := e.planDir(fsys)
 	if err != nil {
-		return fmt.Errorf("engine: list %s: %w", e.dir, err)
-	}
-	plan, err := planRecovery(names)
-	if err != nil {
-		// A malformed data-file name means the directory can't be trusted:
-		// translate makes it ErrCorrupt (DD 2.1).
-		return translate(fmt.Errorf("engine: recover %s: %w", e.dir, err))
-	}
-
-	var cut *tailCut
-	for i, rf := range plan.replay {
-		// ignoreHints scans instead and leaves the hint on disk.
-		if rf.hint != nil && !e.opts.ignoreHints {
-			var used bool
-			if used, err = e.replayHint(fsys, rf.name, *rf.hint); err != nil {
-				return err
-			}
-			if used {
-				continue // the data file is not read (DD 2.4.3)
-			}
-			plan.remove = append(plan.remove, *rf.hint)
-		}
-		last := i == len(plan.replay)-1
-		if cut, err = e.replayFile(fsys, rf.name, last); err != nil {
-			return err
-		}
-	}
-
-	if err = e.removeStale(fsys, plan.remove); err != nil {
 		return err
 	}
-	if cut != nil {
-		if err = e.repairTail(fsys, *cut); err != nil {
+	res, err := e.replay(fsys, plan)
+	if err != nil {
+		return err
+	}
+
+	if err = e.removeStale(fsys, append(plan.remove, res.rejected...)); err != nil {
+		return err
+	}
+	if res.cut != nil {
+		if err = e.repairTail(fsys, *res.cut); err != nil {
 			return err
 		}
 	}
@@ -75,7 +66,69 @@ func (e *Engine) recover(fsys vfs.FS) error {
 	e.nextID = uint64(plan.nextID) + 1
 	// Registered sizes already reflect the tail cut.
 	e.diskBytes.Store(e.store.DiskBytes())
+	// Written once the background tasks start (DD 2.4.7).
+	e.segmentHints.push(res.needHint...)
 	return nil
+}
+
+// planDir lists the directory and plans recovery (DD 2.4.2).
+func (e *Engine) planDir(fsys vfs.FS) (recoveryPlan, error) {
+	names, err := fsys.List(e.dir)
+	if err != nil {
+		return recoveryPlan{}, fmt.Errorf("engine: list %s: %w", e.dir, err)
+	}
+	plan, err := planRecovery(names)
+	if err != nil {
+		// A malformed data-file name means the directory can't be trusted:
+		// translate makes it ErrCorrupt (DD 2.1).
+		return recoveryPlan{}, translate(fmt.Errorf("engine: recover %s: %w", e.dir, err))
+	}
+	return plan, nil
+}
+
+// replay loads every file of the plan into KeyDir and the counters, in
+// replay order (DD 2.4.3): from its hint if the hint is trusted, by a
+// full scan otherwise. It only reads: the result says what to change.
+//
+// The segment last in replay order is always scanned, its hint unused,
+// because the torn-tail rule needs its bytes (DD 2.2.3.6, DD 2.4.6). Its
+// hint stays on disk for the next Open, when the segment is no longer
+// last, unless its tail is cut: then the hint no longer tiles it and is
+// removed.
+func (e *Engine) replay(fsys vfs.FS, plan recoveryPlan) (replayResult, error) {
+	var res replayResult
+	for i, rf := range plan.replay {
+		last := i == len(plan.replay)-1
+		lastSegment := last && rf.name.Kind == storage.KindSegment
+		hasHint := rf.hint != nil
+		// ignoreHints scans instead and leaves the hint on disk.
+		if hasHint && !e.opts.ignoreHints && !lastSegment {
+			used, err := e.replayHint(fsys, rf.name, *rf.hint)
+			if err != nil {
+				return replayResult{}, err
+			}
+			if used {
+				continue // the data file is not read (DD 2.4.3)
+			}
+			res.rejected = append(res.rejected, *rf.hint)
+			hasHint = false
+		}
+		cut, err := e.replayFile(fsys, rf.name, last)
+		if err != nil {
+			return replayResult{}, err
+		}
+		if cut != nil {
+			res.cut = cut
+			if hasHint {
+				res.rejected = append(res.rejected, *rf.hint)
+				hasHint = false
+			}
+		}
+		if rf.name.Kind == storage.KindSegment && !hasHint {
+			res.needHint = append(res.needHint, rf.name.ID)
+		}
+	}
+	return res, nil
 }
 
 // replayFile scans one file into KeyDir, liveBytes and the file's counters

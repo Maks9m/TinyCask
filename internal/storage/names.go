@@ -24,6 +24,11 @@ const (
 	KindHint
 	// KindHintTmp is an unfinished hint; recovery deletes it.
 	KindHintTmp
+	// KindSegmentHint is the hint file seg_<id>.hint of the sealed segment
+	// seg_<id>.data (DD 2.2.3). Like KindHint it is never a source of data.
+	KindSegmentHint
+	// KindSegmentHintTmp is an unfinished segment hint; recovery deletes it.
+	KindSegmentHintTmp
 )
 
 // idDigits is the zero-padded width of every number in a name: enough for
@@ -42,9 +47,11 @@ type fileNamePattern struct {
 // (ARCHITECTURE §2, R-STATE).
 // KindHintTmp comes before KindCompactTmp: both end in ".tmp", and a hint
 // tmp would otherwise parse as a compact tmp with a malformed number.
-func fileNamePatterns() [5]fileNamePattern {
+func fileNamePatterns() [7]fileNamePattern {
 	return [...]fileNamePattern{
 		{KindSegment, "seg_", ".data"},
+		{KindSegmentHintTmp, "seg_", ".hint.tmp"},
+		{KindSegmentHint, "seg_", ".hint"},
 		{KindCompact, "compact_", ".data"},
 		{KindHintTmp, "compact_", ".hint.tmp"},
 		{KindCompactTmp, "compact_", ".tmp"},
@@ -65,6 +72,10 @@ func (k FileKind) String() string {
 		return "hint"
 	case KindHintTmp:
 		return "hint-tmp"
+	case KindSegmentHint:
+		return "segment-hint"
+	case KindSegmentHintTmp:
+		return "segment-hint-tmp"
 	}
 	return "FileKind(" + strconv.Itoa(int(k)) + ")"
 }
@@ -102,11 +113,11 @@ type FileName struct {
 	Lo, Hi uint32
 }
 
-// Interval returns the file's interval: [ID, ID] for a segment, [Lo, Hi]
-// for a compaction file (DD 2.1, Storage item 8). It is the one place that
-// derives it (ARCHITECTURE §3.3).
+// Interval returns the file's interval: [ID, ID] for a segment and its
+// hint files, [Lo, Hi] for a compaction file (DD 2.1, Storage item 8). It
+// is the one place that derives it (ARCHITECTURE §3.3).
 func (n FileName) Interval() Interval {
-	if n.Kind == KindSegment {
+	if !n.Kind.isCompaction() {
 		return Interval{Lo: n.ID, Hi: n.ID}
 	}
 	return Interval{Lo: n.Lo, Hi: n.Hi}
@@ -134,6 +145,52 @@ func (n FileName) String() string {
 	return ""
 }
 
+// IsHint reports whether n is a finished hint file of either kind.
+func (n FileName) IsHint() bool { return n.Kind == KindHint || n.Kind == KindSegmentHint }
+
+// IsTmp reports whether n is an unfinished file that recovery deletes
+// (DD 2.4.2).
+func (n FileName) IsTmp() bool {
+	return n.Kind == KindCompactTmp || n.Kind == KindHintTmp || n.Kind == KindSegmentHintTmp
+}
+
+// Hint returns the hint file of data file n: seg_<id>.hint for a segment
+// (DD 2.2.3), compact_<lo>_<hi>_<id>.hint for an output (DD 2.2.2). ok is
+// false for any other kind.
+func (n FileName) Hint() (hint FileName, ok bool) {
+	switch n.Kind {
+	case KindSegment:
+		return n.WithKind(KindSegmentHint), true
+	case KindCompact:
+		return n.WithKind(KindHint), true
+	}
+	return FileName{}, false
+}
+
+// HintTmp returns the name data file n's hint is written under before its
+// rename (DD 2.2.3.3, DD 2.5.4). ok is false for a kind without a hint.
+func (n FileName) HintTmp() (tmp FileName, ok bool) {
+	switch n.Kind {
+	case KindSegment:
+		return n.WithKind(KindSegmentHintTmp), true
+	case KindCompact:
+		return n.WithKind(KindHintTmp), true
+	}
+	return FileName{}, false
+}
+
+// DataFile returns the data file hint n describes. ok is false unless n is
+// a finished hint.
+func (n FileName) DataFile() (data FileName, ok bool) {
+	switch n.Kind {
+	case KindSegmentHint:
+		return n.WithKind(KindSegment), true
+	case KindHint:
+		return n.WithKind(KindCompact), true
+	}
+	return FileName{}, false
+}
+
 // Readable reports whether the file holds servable records (segment or compact).
 func (n FileName) Readable() bool {
 	return n.Kind == KindSegment || n.Kind == KindCompact
@@ -141,6 +198,14 @@ func (n FileName) Readable() bool {
 
 // SegmentName returns seg_<id>.data.
 func SegmentName(id uint32) string { return FileName{Kind: KindSegment, ID: id}.String() }
+
+// SegmentHintName returns seg_<id>.hint (DD 2.2.3).
+func SegmentHintName(id uint32) string { return FileName{Kind: KindSegmentHint, ID: id}.String() }
+
+// SegmentHintTmpName returns seg_<id>.hint.tmp (DD 2.2.3).
+func SegmentHintTmpName(id uint32) string {
+	return FileName{Kind: KindSegmentHintTmp, ID: id}.String()
+}
 
 // CompactFile returns the output compact_<lo>_<hi>_<id>.data of a window
 // that occupied iv.

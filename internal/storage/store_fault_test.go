@@ -332,7 +332,9 @@ func TestFault_StoreDrop(t *testing.T) {
 	t.Run("remove fails", func(t *testing.T) {
 		t.Parallel()
 		s, ffs, dir, frames := buildSealed(t, 2)
-		ffs.FailNth(simfs.OpRemove, 1, errInjected)
+		// Each dropped file loses its hint first (DD 2.2.3.5); seg 1 has
+		// none, so its data file is the second Remove.
+		ffs.FailNth(simfs.OpRemove, 2, errInjected)
 		mark := len(ffs.Log())
 		require.ErrorIs(t, s.Drop([]uint32{1, 2}), errInjected)
 		ops := opsSince(ffs, mark)
