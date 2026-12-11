@@ -26,6 +26,7 @@ type Store interface {
 const (
 	codeNoSpace         = "no_space"
 	codeReadOnly        = "read_only"
+	codeIO              = "io_error"
 	codeInvalidArgument = "invalid_argument"
 	codeCorrupt         = "corrupt"
 	codeBusy            = "busy"
@@ -194,12 +195,15 @@ func (d *dispatcher) quit(_ context.Context, w *Writer, _ [][]byte) bool {
 }
 
 // replyError answers an engine error with its code. An error the table does
-// not know becomes "internal": its details go to the log, never to the
-// client (ARCHITECTURE §9).
+// not know becomes "internal"; its details, like those of an I/O error, go
+// to the log, never to the client (ARCHITECTURE §9).
 func (d *dispatcher) replyError(w *Writer, op string, err error) {
 	code, detail, ok := errorReply(err)
-	if !ok {
+	switch {
+	case !ok:
 		d.log.Error("server: unexpected store error", "command", op, "err", err)
+	case code == codeIO:
+		d.log.Error("server: store I/O error", "command", op, "err", err)
 	}
 	w.Error(code, detail)
 }
@@ -215,6 +219,9 @@ func errorReply(err error) (code, detail string, ok bool) {
 	}{
 		{engine.ErrReadOnly, codeReadOnly, "the store refuses writes"},
 		{engine.ErrNoSpace, codeNoSpace, "no space left on device"},
+		// DD 2.3.3.4: a failed system call, not damaged data. The cause
+		// (file, errno) is logged by replyError.
+		{engine.ErrIO, codeIO, "a disk operation failed, see the server log"},
 		{engine.ErrInvalidKey, codeInvalidArgument, "empty key"},
 		{engine.ErrKeyTooLarge, codeInvalidArgument, "key too large"},
 		{engine.ErrValueTooLarge, codeInvalidArgument, "value too large"},

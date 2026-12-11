@@ -125,8 +125,9 @@ func (r *modelRun) write(f writeFault) {
 	case f == faultQuota:
 		requireOnlyEngineError(r.tb, err, ErrNoSpace)
 	default:
-		// The cause is simfs.ErrInjected, or io.ErrShortWrite for a short write.
-		requireOnlyEngineError(r.tb, err, ErrCorrupt)
+		// The cause is simfs.ErrInjected, or io.ErrShortWrite for a short
+		// write: the catch-all ErrIO of DD 2.3.3.4.
+		requireOnlyEngineError(r.tb, err, ErrIO)
 	}
 }
 

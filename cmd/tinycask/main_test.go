@@ -99,8 +99,12 @@ func TestRun_InvalidValues(t *testing.T) {
 		{"compact ratio above 1", []string{"-compact-ratio", "1.5"}, "-compact-ratio"},
 		{"NaN compact ratio", []string{"-compact-ratio", "NaN"}, "-compact-ratio"},
 		{"zero compact min bytes", []string{"-compact-min-bytes", "0"}, "-compact-min-bytes"},
+		{"zero compact max bytes", []string{"-compact-max-bytes", "0"}, "-compact-max-bytes"},
+		{"negative compact max bytes", []string{"-compact-max-bytes", "-1KiB"}, "-compact-max-bytes"},
 		{"negative compact interval", []string{"-compact-interval", "-1s"}, "-compact-interval"},
 		{"zero max conns", []string{"-max-conns", "0"}, "-max-conns"},
+		{"zero idle timeout", []string{"-idle-timeout", "0"}, "-idle-timeout"},
+		{"negative idle timeout", []string{"-idle-timeout", "-1m"}, "-idle-timeout"},
 		{"bad address", []string{"-addr", "nonsense"}, "-addr"},
 	}
 	for _, tt := range tests {
@@ -137,12 +141,47 @@ func TestParseConfig_Defaults(t *testing.T) {
 		SyncInterval:    time.Second,
 		CompactRatio:    0.5,
 		CompactMinBytes: 16 << 20,
+		CompactMaxBytes: 256 << 20,
 		CompactInterval: 10 * time.Second,
 	}, cfg.engine)
 	assert.Equal(t, server.Options{
-		Limits:   server.Limits{MaxInline: 64 << 10, MaxArgs: 8, MaxBulk: 1 << 20},
-		MaxConns: 1024,
+		Limits:      server.Limits{MaxInline: 64 << 10, MaxArgs: 8, MaxBulk: 1 << 20},
+		MaxConns:    1024,
+		IdleTimeout: 5 * time.Minute,
 	}, cfg.server)
+}
+
+// DD 2.8.1: every parameter of the DD 2.8 table has a flag, including the
+// step-window budget and the idle timeout, and each flag reaches its option.
+func TestParseConfig_EveryParameterHasAFlag(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		parameter string
+		args      []string
+		got       func(config) any
+		want      any
+	}{
+		{"key size", []string{"-max-key-size", "2KiB"}, func(c config) any { return c.engine.MaxKeySize }, uint32(2 << 10)},
+		{"value size", []string{"-max-value-size", "2MiB"}, func(c config) any { return c.engine.MaxValueSize }, uint32(2 << 20)},
+		{"segment size", []string{"-max-segment-size", "1MiB"}, func(c config) any { return c.engine.MaxSegmentSize }, int64(1 << 20)},
+		{"sync policy", []string{"-sync", "never"}, func(c config) any { return c.engine.Sync }, engine.SyncNever},
+		{"sync interval", []string{"-sync-interval", "3s"}, func(c config) any { return c.engine.SyncInterval }, 3 * time.Second},
+		{"TCP address", []string{"-addr", "127.0.0.1:7001"}, func(c config) any { return c.addr }, "127.0.0.1:7001"},
+		{"connection limit", []string{"-max-conns", "7"}, func(c config) any { return c.server.MaxConns }, 7},
+		{"idle timeout", []string{"-idle-timeout", "90s"}, func(c config) any { return c.server.IdleTimeout }, 90 * time.Second},
+		{"compaction ratio", []string{"-compact-ratio", "0.25"}, func(c config) any { return c.engine.CompactRatio }, 0.25},
+		{"compaction minimum", []string{"-compact-min-bytes", "1MiB"}, func(c config) any { return c.engine.CompactMinBytes }, int64(1 << 20)},
+		{"compaction check period", []string{"-compact-interval", "1m"}, func(c config) any { return c.engine.CompactInterval }, time.Minute},
+		{"step window budget", []string{"-compact-max-bytes", "1MiB"}, func(c config) any { return c.engine.CompactMaxBytes }, int64(1 << 20)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.parameter, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := parseConfig(append([]string{"-dir", "/data"}, tt.args...), io.Discard)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, tt.got(cfg))
+		})
+	}
 }
 
 func TestParseConfig_Values(t *testing.T) {
@@ -150,16 +189,18 @@ func TestParseConfig_Values(t *testing.T) {
 	cfg, err := parseConfig([]string{
 		"-addr", "127.0.0.1:7000", "-dir", "/tmp/x", "-sync", "always",
 		"-max-segment-size", "4KiB", "-max-key-size", "2KiB", "-max-value-size", "512B",
-		"-compact-ratio", "1", "-compact-min-bytes", "1MiB", "-compact-interval", "0", "-max-conns", "3",
+		"-compact-ratio", "1", "-compact-min-bytes", "1MiB", "-compact-max-bytes", "8KiB",
+		"-compact-interval", "0", "-max-conns", "3", "-idle-timeout", "30s",
 	}, io.Discard)
 	require.NoError(t, err)
 	assert.Equal(t, engine.Options{
 		MaxSegmentSize: 4 << 10, MaxKeySize: 2 << 10, MaxValueSize: 512,
-		Sync: engine.SyncAlways, CompactRatio: 1, CompactMinBytes: 1 << 20,
+		Sync: engine.SyncAlways, CompactRatio: 1, CompactMinBytes: 1 << 20, CompactMaxBytes: 8 << 10,
 	}, cfg.engine, "no SyncInterval with -sync always; 0 disables the trigger")
 	// The parser accepts every key the write policy allows.
 	assert.Equal(t, int64(2<<10), cfg.server.Limits.MaxBulk)
 	assert.Equal(t, 3, cfg.server.MaxConns)
+	assert.Equal(t, 30*time.Second, cfg.server.IdleTimeout)
 
 	cfg, err = parseConfig([]string{"-sync", "interval", "-sync-interval", "250ms"}, io.Discard)
 	require.NoError(t, err)
@@ -298,6 +339,34 @@ func TestServe_EngineOnSimFS(t *testing.T) {
 	_, err = eng.Get([]byte("gone"))
 	require.ErrorIs(t, err, engine.ErrKeyNotFound)
 	require.NoError(t, eng.Close())
+}
+
+// DD 2.3.3.4 through the whole stack: a SET whose disk write fails with an
+// I/O error is rolled back and answered "io_error", never "corrupt" (no
+// stored byte was checked), and the engine stays writable.
+func TestServe_FailedWriteRepliesIOErrorNotCorrupt(t *testing.T) {
+	t.Parallel()
+	fsys := simfs.New()
+	cfg, err := parseConfig([]string{"-dir", "/data", "-sync", "always"}, io.Discard)
+	require.NoError(t, err)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, fsys, cfg, func() (net.Listener, error) { return ln, nil }, slog.New(slog.DiscardHandler))
+	}()
+
+	cl := dial(t, ln.Addr().String())
+	cl.do("SET a 1\r\n", "+OK\r\n")
+	fsys.FailNth(simfs.OpWrite, 1, errors.New("input/output error"))
+	cl.do("SET b 2\r\n", "-ERR io_error a disk operation failed, see the server log\r\n")
+	cl.do("GET b\r\n", "$-1\r\n")
+	cl.do("SET b 3\r\n", "+OK\r\n")
+	cl.do("GET b\r\n", "$1\r\n3\r\n")
+
+	cancel()
+	require.NoError(t, <-served)
 }
 
 // A failing listen closes the engine again, so its lock is released.

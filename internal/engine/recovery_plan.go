@@ -65,7 +65,9 @@ func planRecovery(names []string) (recoveryPlan, error) {
 	}
 	if seen {
 		if maxNum == math.MaxUint32 {
-			return recoveryPlan{}, fmt.Errorf("file IDs exhausted at %d", maxNum)
+			// No ID is left for the new active segment; only a damaged or
+			// hand-made name gets here (DD 2.1, Storage item 7).
+			return recoveryPlan{}, fmt.Errorf("%w: file IDs exhausted at %d", ErrCorrupt, maxNum)
 		}
 		plan.nextID = maxNum + 1
 	}

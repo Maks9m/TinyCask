@@ -89,8 +89,9 @@ type Engine struct {
 // Errors: an invalid Options value (not an engine sentinel, DD 2.3.3.4);
 // ErrLocked if another engine holds dir; ErrCorrupt for damage that is not a
 // torn tail or an untrustworthy directory; ErrReadOnly if an fsync left the
-// store refusing writes; ErrNoSpace if the device is full; ErrCorrupt
-// wrapping any other I/O error (DD 2.3.3.4).
+// store refusing writes; ErrNoSpace if the device is full; ErrIO wrapping
+// any other I/O error, such as a directory that cannot be created
+// (DD 2.3.3.4).
 func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 	opts, err := opts.withDefaults()
 	if err != nil {
@@ -126,7 +127,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*Engine, error) {
 // Errors, in precedence order (DD 2.3.3.2): ErrClosed; ErrInvalidKey,
 // ErrKeyTooLarge, ErrValueTooLarge; ErrReadOnly (the store refuses writes,
 // or this write left it so: the outcome is unknown, DD 2.3.3.1); ErrNoSpace
-// (rolled back, still writable); ErrCorrupt wrapping any other I/O error of
+// (rolled back, still writable); ErrIO wrapping any other I/O error of
 // a write that was rolled back (DD 2.3.3.4).
 func (e *Engine) Put(key, value []byte) error {
 	// Fast path; the leader re-checks under the lock for a racing Close.
@@ -160,8 +161,8 @@ func (e *Engine) Put(key, value []byte) error {
 // lock. It works on a read-only engine.
 //
 // Errors: ErrClosed; ErrInvalidKey; ErrKeyNotFound; ErrCorrupt if the record
-// fails its checks or its file keeps disappearing (DD 2.3.2.5), and wrapping
-// a read I/O error (DD 2.3.3.4).
+// fails its checks or its file keeps disappearing (DD 2.3.2.5); ErrIO
+// wrapping a read I/O error (DD 2.3.3.4).
 func (e *Engine) Get(key []byte) ([]byte, error) {
 	if e.closed.Load() {
 		return nil, ErrClosed
@@ -217,7 +218,7 @@ func (e *Engine) readValue(key []byte, entry index.Entry) ([]byte, error) {
 //
 // Errors, in precedence order (DD 2.3.3.2): ErrClosed; ErrInvalidKey;
 // ErrReadOnly (as for Put); ErrKeyNotFound; ErrNoSpace (rolled back, still
-// writable); ErrCorrupt wrapping any other I/O error of a write that was
+// writable); ErrIO wrapping any other I/O error of a write that was
 // rolled back (DD 2.3.3.4).
 func (e *Engine) Delete(key []byte) error {
 	if e.closed.Load() {
@@ -240,7 +241,7 @@ func (e *Engine) Delete(key []byte) error {
 // error, and other methods then return ErrClosed.
 //
 // Errors: ErrReadOnly if the final fsync failed (writes since the last sync
-// may be lost on power loss); ErrCorrupt wrapping a close or unlock I/O
+// may be lost on power loss); ErrIO wrapping a close or unlock I/O
 // error (DD 2.3.3.4).
 func (e *Engine) Close() error {
 	var err error

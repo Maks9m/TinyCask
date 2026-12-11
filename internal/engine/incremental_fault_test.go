@@ -154,15 +154,15 @@ func TestFault_IncrementalFailures(t *testing.T) {
 		readOnly bool
 		same     bool // no file changed
 	}{
-		{"write copy", simfs.OpWrite, 1, ErrCorrupt, false, true},
-		{"create tmp", simfs.OpCreate, 1, ErrCorrupt, false, true},
+		{"write copy", simfs.OpWrite, 1, ErrIO, false, true},
+		{"create tmp", simfs.OpCreate, 1, ErrIO, false, true},
 		// A step does not roll: sync 1 is the active segment's before the
 		// commit (DD 2.5.3), 2 the output's, 3 the hint's, 4 Register's.
 		{"sync active segment", simfs.OpSync, 1, ErrReadOnly, true, true},
 		{"sync output", simfs.OpSync, 2, ErrReadOnly, true, false},
 		{"syncdir after rename", simfs.OpSyncDir, 1, ErrReadOnly, true, false},
 		{"register sync", simfs.OpSync, 4, ErrReadOnly, true, false},
-		{"remove input", simfs.OpRemove, 1, ErrCorrupt, false, false},
+		{"remove input", simfs.OpRemove, 1, ErrIO, false, false},
 		{"syncdir after drop", simfs.OpSyncDir, 3, ErrReadOnly, true, false},
 	}
 	for _, c := range cases {

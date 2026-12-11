@@ -349,7 +349,7 @@ func TestCommit_GroupFailedWriteMidBatch(t *testing.T) {
 			require.NoError(t, errs[0])
 			// Rolled back, still writable: the catch-all row (DD 2.3.3.4).
 			requireTranslatedIO(t, errs[1], simfs.ErrInjected)
-			requireOnlyEngineError(t, errs[1], ErrCorrupt)
+			requireOnlyEngineError(t, errs[1], ErrIO)
 			require.NoError(t, errs[2])
 			_, err := e.Get([]byte("b"))
 			require.ErrorIs(t, err, ErrKeyNotFound)

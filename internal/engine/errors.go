@@ -24,6 +24,13 @@ var ErrValueTooLarge = errors.New("engine: value too large")
 // engine stays writable.
 var ErrNoSpace = errors.New("engine: no space left on device")
 
+// ErrIO reports a failed system call whose data was never checked, such as
+// a disk I/O error, a denied permission or a data directory that cannot be
+// created. It is also every lower-layer failure that no other engine error
+// names (DD 2.3.3.4). A failed write was rolled back and the engine stays
+// writable; the cause is in the chain.
+var ErrIO = errors.New("engine: I/O error")
+
 // ErrReadOnly reports that the store refuses writes: a failed truncate, a
 // failed fsync of a file or the directory, or no file ID left (DD 2.3.1.7,
 // DD 2.7.3, DD 2.1). Returned by the write that caused it, whose outcome is
@@ -34,9 +41,10 @@ var ErrReadOnly = errors.New("engine: read-only")
 // ErrClosed reports a call after Close.
 var ErrClosed = errors.New("engine: closed")
 
-// ErrCorrupt reports a record that failed validation (CRC, header or key),
-// an untrustworthy directory, or any lower-layer failure no other engine
-// error names, such as an I/O error (DD 2.3.3.4). The cause is in the chain.
+// ErrCorrupt reports bytes on disk that failed validation: a record (CRC,
+// header or key), or a directory that cannot be trusted, such as a malformed
+// file name or overlapping intervals (DD 2.3.3.4). A failed system call is
+// ErrIO instead. The cause is in the chain.
 var ErrCorrupt = errors.New("engine: corrupt data")
 
 // ErrLocked reports that another engine holds the data directory's LOCK.
@@ -51,7 +59,7 @@ var ErrCompactionRunning = errors.New("engine: compaction already running")
 //     error is ErrReadOnly wrapping the cause, whatever the cause was
 //     (DD 2.3.3.3). No table order can make "no space" win.
 //  2. otherwise one table maps the cause; anything it does not name becomes
-//     ErrCorrupt (DD 2.3.3.4).
+//     ErrIO (DD 2.3.3.4).
 //
 // ErrClosed wins over both (DD 2.3.3.2). The original error stays in the
 // chain. Reads use stage 2 only: a read-only engine still serves them.
@@ -80,8 +88,9 @@ func translateAt(err error, writable bool) error {
 
 // translate is stage 2: an engine error is returned as it is; otherwise the
 // first matching row of the table wins, and an error no row matches (such as
-// a rolled-back I/O failure) becomes ErrCorrupt, so no lower-layer error
-// leaves the engine on its own (DD 2.3.3.4).
+// a rolled-back I/O failure) becomes ErrIO, so no lower-layer error leaves
+// the engine on its own (DD 2.3.3.4). A failed system call says nothing
+// about the stored bytes, so the fallback is never ErrCorrupt.
 func translate(err error) error {
 	if err == nil || isEngineError(err) {
 		return err
@@ -91,7 +100,7 @@ func translate(err error) error {
 			return fmt.Errorf("%w: %w", m.to, err)
 		}
 	}
-	return fmt.Errorf("%w: %w", ErrCorrupt, err)
+	return fmt.Errorf("%w: %w", ErrIO, err)
 }
 
 // engineErrors is every engine sentinel (DD 2.3.3.4, ARCHITECTURE §8). A
@@ -99,7 +108,7 @@ func translate(err error) error {
 func engineErrors() []error {
 	return []error{
 		ErrKeyNotFound, ErrInvalidKey, ErrKeyTooLarge, ErrValueTooLarge, ErrNoSpace,
-		ErrReadOnly, ErrClosed, ErrCorrupt, ErrLocked, ErrCompactionRunning,
+		ErrIO, ErrReadOnly, ErrClosed, ErrCorrupt, ErrLocked, ErrCompactionRunning,
 	}
 }
 

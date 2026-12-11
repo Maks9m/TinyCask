@@ -85,8 +85,8 @@ func (e *Engine) recover(fsys vfs.FS) error {
 // last file, if that file is a seg_, becomes a planned tailCut; any other
 // stop is ErrCorrupt naming the file and offset. An I/O error says nothing
 // about the bytes, so it fails Open without a verdict: nothing on disk
-// changes and the next Open classifies again. (Open still reports it as
-// ErrCorrupt, the catch-all of DD 2.3.3.4.)
+// changes and the next Open classifies again. (Open reports it as ErrIO,
+// the catch-all of DD 2.3.3.4.)
 func (e *Engine) replayFile(fsys vfs.FS, name storage.FileName, last bool) (*tailCut, error) {
 	path := filepath.Join(e.dir, name.String())
 	f, err := fsys.Open(path)
