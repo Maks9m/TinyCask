@@ -80,6 +80,28 @@ func TestSegmentHint_RollQueuesTheSealedSegment(t *testing.T) {
 	assert.True(t, e.store.Writable())
 }
 
+// TestSegmentHint_PushWhileWriterBusyLeavesAWakeup (DD 2.2.3.1): a roll
+// that pushes while the writer is busy, so nobody is waiting on wake, must
+// leave a signal behind. Otherwise a writer that has just found the queue
+// empty goes to sleep with a segment queued. Pushes never block.
+func TestSegmentHint_PushWhileWriterBusyLeavesAWakeup(t *testing.T) {
+	q := newSegmentHintQueue()
+	q.push(7)
+	q.push(8)
+	select {
+	case <-q.wake:
+	default:
+		t.Fatal("a push with no waiting writer left no wakeup")
+	}
+	for _, want := range []uint32{7, 8} {
+		id, ok := q.pop()
+		require.True(t, ok)
+		assert.Equal(t, want, id)
+	}
+	_, ok := q.pop()
+	assert.False(t, ok)
+}
+
 // TestSegmentHint_WriteOrder (DD 2.2.3.3, DD 2.7.2): the hint is written to
 // seg_<id>.hint.tmp, synced before its rename to seg_<id>.hint, and the
 // directory is synced after the rename.

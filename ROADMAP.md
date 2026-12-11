@@ -527,7 +527,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && go test -race -count=1 ./cmd/tinycask/ && go test -race -count=3 ./...`
 
 ## G14 — Pre-final self-review (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `test/self-review`
 - **Goal:** Run the Professor's grading process on ourselves before the final: fresh sabotages, a bug hunt for combinations, a review of mutation survivors, a comparison with Redis on new inputs, and a check of every document claim. Fixing only the listed findings is not enough (midterm priority 5; early-final §17).
 - **Read first:** `EARLY_FINAL_FEEDBACK.md` §1 (how terms are defined), §8, §12, §13, §14 (the nine sabotage categories), §16; `MIDTERM_FEEDBACK.md` §10–§12; DD 3.5, 3.6.

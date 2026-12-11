@@ -108,6 +108,46 @@ func TestServer_ReadOnlyEngine(t *testing.T) {
 	assert.Contains(t, cl.readBulk("INFO\r\n"), "read_only:1\r\n")
 }
 
+// DD 2.3.3.4 and DD 2.3.2.4 through the socket: a GET whose disk read
+// fails is answered io_error (no byte was checked) and the next GET reads
+// the value; a GET of a stored value with a flipped byte is answered
+// corrupt. Neither closes the connection, and other keys still read.
+func TestServer_GetReadFailureAndDamageThroughTheEngine(t *testing.T) {
+	t.Parallel()
+	fsys := simfs.New()
+	cl := dial(t, startServe(t, fsys, "-sync", "always"))
+	cl.do("SET a apple\r\n", "+OK\r\n")
+	cl.do("SET b banana\r\n", "+OK\r\n")
+
+	fsys.FailNth(simfs.OpReadAt, 1, nil)
+	cl.do("GET a\r\n", "-ERR io_error a disk operation failed, see the server log\r\n")
+	cl.do("GET a\r\n", bulkReply("apple"))
+
+	// The first record is a's: a 21-byte header (DD 2.2.1), the key, then
+	// the value. Flip the value's last byte.
+	flipByteAt(t, fsys, "/data/seg_0000000001.data", int64(21+len("a")+len("apple")-1))
+	cl.do("GET a\r\n", "-ERR corrupt stored data failed validation\r\n")
+	cl.do("GET b\r\n", bulkReply("banana"))
+}
+
+// flipByteAt inverts byte off of the file at path in place, through a
+// second handle on the same file.
+func flipByteAt(t *testing.T, fsys *simfs.SimFS, path string, off int64) {
+	t.Helper()
+	f, err := fsys.Open(path)
+	require.NoError(t, err)
+	size, err := f.Size()
+	require.NoError(t, err)
+	data := make([]byte, size)
+	_, err = f.ReadAt(data, 0)
+	require.NoError(t, err)
+	data[off] ^= 0xff
+	require.NoError(t, f.Truncate(0))
+	_, err = f.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
 // DD 2.3.1.5 through the socket: two clients write one key at once. Every
 // SET is acknowledged, the value a GET then returns is one a client wrote,
 // and the same value is there after a reopen, since the log order and the

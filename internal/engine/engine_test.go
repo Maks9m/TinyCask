@@ -132,6 +132,35 @@ func TestEngine_GetReturnsCallerOwnedCopy(t *testing.T) {
 	assertValue(t, e, "k", "value")
 }
 
+// TestEngine_GetIsOneReadOfTheRecord (DD 2.3.2.1, DD 2.3.2.2, DD 2.3.2.3):
+// a missing key is answered from the KeyDir with no disk read, and a
+// present one with exactly one ReadAt, of the file the KeyDir names, that
+// returns the whole record, so the value comes back from that single read.
+func TestEngine_GetIsOneReadOfTheRecord(t *testing.T) {
+	sim := simfs.New()
+	opts := testOptions(limits{})
+	value := strings.Repeat("v", 300)
+	e := openTest(t, sim, opts)
+	require.NoError(t, e.Put([]byte("key"), []byte(value)))
+	require.NoError(t, e.Put([]byte("other"), []byte("x")))
+	seg := storage.SegmentName(activeID(t, e))
+	require.NoError(t, e.Close())
+
+	// Reopened, the segment is sealed and opened through the counting FS.
+	e, _, fsys := reopenCounting(t, sim, opts)
+	before := fsys.counts()
+	_, err := e.Get([]byte("absent"))
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	assert.Equal(t, before, fsys.counts(), "a missing key reads nothing")
+
+	assertValue(t, e, "key", value)
+	after := fsys.counts()
+	assert.Equal(t, before[seg]+1, after[seg], "one read of the record's file")
+	delete(before, seg)
+	delete(after, seg)
+	assert.Equal(t, before, after, "no other file is read")
+}
+
 func TestEngine_SizeLimits(t *testing.T) {
 	const maxKey, maxValue = 16, 64
 	opts := testOptions(limits{})

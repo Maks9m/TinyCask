@@ -114,13 +114,13 @@ Under every policy a process crash (`kill -9`) loses no acknowledged write, and 
 
 Tools: `golangci-lint` v2 for `make lint`, and `go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0` for `make mutate`.
 
-**How it is tested.** Engine tests run on SimFS, an in-memory file system that models crashes (process crash, power loss keeping a random prefix of unsynced bytes, torn writes, a full disk) and can fail any file-system call once. On top of it: fault-injection and crash tests at every I/O point, property-based tests with `pgregory.net/rapid` (an engine-versus-model test with restarts of both kinds, concurrent writers, group commit, hints, compaction), fuzz targets for the record, log, hint and protocol parsers, and mutation testing with an efficacy above 90%. DD 3.6 maps every rule of the design to the test that checks it. Randomized tests take `-seed`, log it, and replay with the same value.
+**How it is tested.** Engine tests run on SimFS, an in-memory file system that models crashes (process crash, power loss keeping a random prefix of unsynced bytes, torn writes, a full disk) and can fail any file-system call once. On top of it: fault-injection and crash tests at every I/O point, property-based tests with `pgregory.net/rapid` (an engine-versus-model test with restarts of both kinds, concurrent writers, group commit, hints, compaction), fuzz targets for the record, log, hint and protocol parsers, and mutation testing with an efficacy above 90%. DD 3.6 maps each rule of the design to the tests that cite it; the table is generated from the tests' comments, and `TestDocs_TraceabilityTableMatchesTests` fails when it drifts. Randomized tests take `-seed`, log it, and replay with the same value.
 
 ## Known limitations
 
 - Every key must fit in RAM: about 117 bytes per 16-byte key, measured (see [BENCHMARKS.md](BENCHMARKS.md)).
 - No range queries, key listing, TTL, transactions or multi-key commands.
-- Startup time grows with the data not covered by a trusted hint file: the newest segment, plus any sealed file whose hint is missing (not written yet) or rejected. With the data in the page cache, hints save only about 10–15% of startup time, because building the in-memory index dominates (see [BENCHMARKS.md](BENCHMARKS.md)).
+- Startup time grows with the data not covered by a trusted hint file: the newest segment, plus any sealed file whose hint is missing (not written yet) or rejected. With the data in the page cache, hints save only about 10–16% of startup time, because building the in-memory index dominates (see [BENCHMARKS.md](BENCHMARKS.md)).
 - With a trusted hint, damage inside a sealed file is found by `GET` (`corrupt`), not at startup.
 - `sync=always` throughput is bounded by the device's `fsync` latency, shared across each commit batch.
 - A full merge needs free disk space equal to the live data; a step needs at most its window's size (`CompactMaxBytes`, 256 MiB by default).
@@ -132,7 +132,7 @@ Tools: `golangci-lint` v2 for `make lint`, and `go install github.com/go-gremlin
 | Document | What it covers |
 | --- | --- |
 | [Interactive explainer](https://maks9m.github.io/TinyCask/guide/) | The concepts, with diagrams and a simulator |
-| [docs/design-doc.md](docs/design-doc.md) | Requirements, v1.3 (in Ukrainian); every rule numbered `DD x.y` |
+| [docs/design-doc.md](docs/design-doc.md) | Requirements, v1.4 (in Ukrainian); every rule numbered `DD x.y` |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Packages, on-disk format, flows, locks, durability, wire protocol |
 | [BENCHMARKS.md](BENCHMARKS.md) | Measured performance against the DD 4.1 targets |
 | [MUTATION.md](MUTATION.md) | Mutation-testing results and every surviving mutant explained |

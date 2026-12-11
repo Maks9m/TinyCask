@@ -147,6 +147,23 @@ func TestStore_SegmentHintCanceled(t *testing.T) {
 	assert.Empty(t, opsSince(fsys, mark))
 }
 
+// TestStore_SegmentHintOfAnEmptySegmentCanceled (DD 2.2.3.1, DD 3.5): an
+// empty segment has no record at which the scan checks ctx, so the check
+// after the scan is the one that stops it: a canceled context writes
+// nothing.
+func TestStore_SegmentHintOfAnEmptySegmentCanceled(t *testing.T) {
+	t.Parallel()
+	s, fsys, _ := newTestStore(t)
+	require.NoError(t, s.CreateActive(1))
+	require.NoError(t, s.Roll(2))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mark := len(fsys.Log())
+	require.ErrorIs(t, s.WriteSegmentHint(ctx, 1), context.Canceled)
+	assert.Empty(t, opsSince(fsys, mark), "no hint file is created")
+	assert.True(t, s.Writable())
+}
+
 // TestStore_SegmentHintDroppedWhileWritten (DD 2.2.3.5): if a merge drops
 // the segment after its bytes were read, the finished hint is removed
 // again, so it never outlives its data file.
