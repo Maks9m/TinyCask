@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -33,6 +34,32 @@ func rolledHistory(tb testing.TB, sim *simfs.SimFS, opts Options) (*Engine, *his
 	return e, h
 }
 
+// The hint writer's two log messages (DD 2.2.3.4).
+const (
+	msgSegmentHintNotWritten = "engine: segment hint not written, the next Open scans the segment"
+	msgSegmentHintReadOnly   = "engine: segment hint fsync failed, the engine is read-only"
+)
+
+// TestSegmentHint_WriterLogsOnlyFailures (DD 2.2.3.4): a hint that is
+// written, or abandoned because Close canceled the writer, logs nothing.
+// Only a failure is reported, and TestFault_SegmentHintWriter checks that.
+func TestSegmentHint_WriterLogsOnlyFailures(t *testing.T) {
+	sim := simfs.New()
+	opts := testOptions(limits{})
+	logs := newLogRecorder()
+	opts.Logger = logs.logger()
+	e, h := rolledHistory(t, sim, opts)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.writeSegmentHint(canceled, 1)
+	writeSegmentHints(t, e)
+	assert.Equal(t, segmentHintNames(1, 2), segmentHintFiles(t, sim, testDir))
+	assert.False(t, logs.has(msgSegmentHintNotWritten), "nothing failed")
+	assert.False(t, logs.has(msgSegmentHintReadOnly), "nothing failed")
+	h.check(t, e)
+}
+
 // TestFault_SegmentHintWriter (DD 2.2.3.4, DD 2.7.3): whichever call of
 // the hint writer fails (the segment read, the .tmp's create, write, sync,
 // close, its rename or the directory sync), no data file changes, every
@@ -56,6 +83,8 @@ func TestFault_SegmentHintWriter(t *testing.T) {
 		t.Run(string(c.op), func(t *testing.T) {
 			sim := simfs.New()
 			opts := testOptions(limits{})
+			logs := newLogRecorder()
+			opts.Logger = logs.logger()
 			e, h := rolledHistory(t, sim, opts)
 			data := snapshotData(t, sim)
 
@@ -64,6 +93,9 @@ func TestFault_SegmentHintWriter(t *testing.T) {
 			require.False(t, sim.Disarm(c.op), "the fault fired")
 			assert.Equal(t, data, snapshotData(t, sim), "no data file changed")
 			assert.Equal(t, c.readOnly, e.Stats().ReadOnly)
+			// The writer has no caller: the log is the only report (DD 2.2.3.4).
+			assert.Equal(t, c.readOnly, logs.has(msgSegmentHintReadOnly))
+			assert.Equal(t, !c.readOnly, logs.has(msgSegmentHintNotWritten))
 			checkReadOnlyOwner(t, e)
 			h.check(t, e)
 			for _, name := range mustList(t, sim, testDir) {

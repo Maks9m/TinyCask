@@ -47,6 +47,9 @@ type Options struct {
 	// onConnDone runs when a connection's goroutine has cleaned up; tests
 	// wait on it instead of sleeping.
 	onConnDone func()
+	// onWoken runs once Shutdown has woken every open connection; tests
+	// wait on it to act after that step instead of racing it.
+	onWoken func()
 }
 
 // withDefaults fills zero fields and rejects negative ones.
@@ -74,6 +77,9 @@ func (o Options) withDefaults() (Options, error) {
 	}
 	if o.onConnDone == nil {
 		o.onConnDone = func() {}
+	}
+	if o.onWoken == nil {
+		o.onWoken = func() {}
 	}
 	return o, nil
 }
@@ -242,6 +248,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			s.closeConn(c)
 		}
 	}
+	s.opts.onWoken()
 
 	drained := make(chan struct{})
 	go func() {

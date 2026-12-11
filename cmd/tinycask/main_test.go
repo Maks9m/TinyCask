@@ -47,7 +47,7 @@ func TestRun_Flags(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			dir := filepath.Join(t.TempDir(), "data")
 
-			code := run(context.Background(), append(tt.args, "-dir", dir), &stdout, &stderr)
+			code := run(stoppedContext(), append(tt.args, "-dir", dir), &stdout, &stderr)
 
 			assert.Equal(t, tt.wantCode, code)
 			if tt.wantStdout == "" {
@@ -60,6 +60,15 @@ func TestRun_Flags(t *testing.T) {
 			assert.NoDirExists(t, dir)
 		})
 	}
+}
+
+// stoppedContext is already canceled. A flag value run accepts by mistake
+// then opens, serves and stops at once, so the case fails promptly instead
+// of serving until the test binary's timeout.
+func stoppedContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
 }
 
 // failWriter fails every write, to check that output errors are not ignored.
@@ -113,7 +122,7 @@ func TestRun_InvalidValues(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			dir := filepath.Join(t.TempDir(), "data")
 
-			code := run(context.Background(), append(tt.args, "-dir", dir), &stdout, &stderr)
+			code := run(stoppedContext(), append(tt.args, "-dir", dir), &stdout, &stderr)
 
 			assert.Equal(t, exitUsage, code)
 			assert.Contains(t, stderr.String(), tt.flag)

@@ -186,17 +186,83 @@ func TestServer_MaxConns(t *testing.T) {
 	third.expect("+PONG\r\n")
 }
 
-// DD 2.1: a connection idle for IdleTimeout is closed.
+// DD 2.1: a connection idle for IdleTimeout is closed. The test fires the
+// timeout itself: a real short deadline also fires when the test process
+// or the server pauses before a request is read, so the test would fail
+// under load.
 func TestServer_IdleTimeout(t *testing.T) {
 	t.Parallel()
+	const idle = time.Hour
 	log, logBuf := testLogger(t)
-	ts := startServer(t, newFakeStore(), Options{IdleTimeout: 50 * time.Millisecond, Logger: log})
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln := &idleListener{Listener: inner, t: t, conns: make(chan *idleConn, 1)}
+	ts := serveOn(t, newFakeStore(), Options{IdleTimeout: idle, Logger: log}, ln)
 	cl := dial(t, ts.addr)
+	sc := <-ln.conns
+
+	sc.expectArmed(idle) // waiting for the first request
 	cl.send("PING\r\n")
 	cl.expect("+PONG\r\n")
+	sc.expectArmed(idle) // armed again after the reply
+	require.NoError(t, sc.expire())
 	cl.expectClosed()
 	assert.Contains(t, logBuf.String(), "idle connection closed")
 }
+
+// idleListener wraps each accepted connection in an idleConn.
+type idleListener struct {
+	net.Listener
+	t     *testing.T
+	conns chan *idleConn
+}
+
+func (l *idleListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	ic := &idleConn{Conn: c, t: l.t, armed: make(chan time.Duration, 16)}
+	l.conns <- ic
+	return ic, nil
+}
+
+// idleConn hands the server's idle deadlines to the test instead of arming
+// them: a deadline in the future is reported on armed, as a duration from
+// now, and the test fires it with expire. A deadline already past
+// (Shutdown waking the connection) is passed through.
+type idleConn struct {
+	net.Conn
+	t     *testing.T
+	armed chan time.Duration
+}
+
+func (c *idleConn) SetReadDeadline(d time.Time) error {
+	if d.IsZero() || !d.After(time.Now()) {
+		return c.Conn.SetReadDeadline(d)
+	}
+	if err := c.Conn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
+	select {
+	case c.armed <- time.Until(d):
+	default: // the test stopped reading; never block the server
+	}
+	return nil
+}
+
+// expectArmed waits for the server to set an idle deadline of idle from now.
+func (c *idleConn) expectArmed(idle time.Duration) {
+	select {
+	case d := <-c.armed:
+		assert.InDelta(c.t, idle, d, float64(guard), "idle deadline")
+	case <-time.After(guard):
+		require.FailNow(c.t, "the server set no idle deadline")
+	}
+}
+
+// expire fires the idle deadline the server armed last.
+func (c *idleConn) expire() error { return c.Conn.SetReadDeadline(time.Unix(1, 0)) }
 
 // DD 2.1, DD 2.8: the idle timeout counts from the last request, not from
 // the connect. A client that sends requests back to back for twice
@@ -308,14 +374,18 @@ func TestServer_ShutdownWaitsForRunningCommand(t *testing.T) {
 	store := newFakeStore()
 	store.entered = make(chan string, 1)
 	store.blockPut = make(chan struct{})
-	ts := startServer(t, store, Options{})
+	woken := make(chan struct{})
+	ts := startServer(t, store, Options{onWoken: func() { close(woken) }})
 	cl := dial(t, ts.addr)
 	cl.send("SET k v\r\nGET k\r\n")
 	require.Equal(t, "put", <-store.entered)
 
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- ts.Shutdown(context.Background()) }()
-	// Serve returns once the listener is closed: Shutdown is under way.
+	// The command is released only after Shutdown has woken the
+	// connection, so a Shutdown that closed it there instead loses the
+	// reply every time, not only when the scheduler lets it.
+	<-woken
 	require.ErrorIs(t, <-ts.serveErr, ErrServerClosed)
 	ts.serveErr <- ErrServerClosed
 	select {
@@ -351,7 +421,15 @@ func TestServer_ShutdownDeadlineCancelsCommands(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, ts.openConns(), "Shutdown returned before its goroutines ended")
 	assert.Contains(t, logBuf.String(), "unexpected store error")
-	cl.expectClosed()
+	// Shutdown cancels the COMPACT before it closes the connection, so the
+	// canceled command's reply may get out first or not at all; either
+	// way the connection then ends.
+	rest, err := io.ReadAll(cl.br)
+	var ne net.Error
+	require.False(t, errors.As(err, &ne) && ne.Timeout(), "connection still open: %v", err)
+	if len(rest) > 0 {
+		assert.Equal(t, "-ERR internal see the server log\r\n", string(rest))
+	}
 }
 
 func TestServer_ServeAfterShutdownOrTwice(t *testing.T) {
