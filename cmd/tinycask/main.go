@@ -130,12 +130,12 @@ type config struct {
 
 // flagValues holds the raw flag values of ARCHITECTURE §12 before checking.
 type flagValues struct {
-	addr, dir, sync                           string
-	syncInterval, compactInterval             time.Duration
-	segmentSize, keySize, valueSize, minBytes byteSize
-	compactRatio                              float64
-	maxConns                                  int
-	showVersion                               bool
+	addr, dir, sync                                     string
+	syncInterval, compactInterval, idleTimeout          time.Duration
+	segmentSize, keySize, valueSize, minBytes, maxBytes byteSize
+	compactRatio                                        float64
+	maxConns                                            int
+	showVersion                                         bool
 }
 
 // parseConfig parses and checks args. Every invalid or contradictory value
@@ -149,6 +149,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		keySize:     byteSize(engine.DefaultMaxKeySize),
 		valueSize:   byteSize(engine.DefaultMaxValueSize),
 		minBytes:    byteSize(engine.DefaultCompactMinBytes),
+		maxBytes:    byteSize(engine.DefaultCompactMaxBytes),
 	}
 	fs.StringVar(&v.addr, "addr", ":6380", "listen address")
 	fs.StringVar(&v.dir, "dir", "./data", "data directory")
@@ -161,9 +162,13 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	fs.Float64Var(&v.compactRatio, "compact-ratio", engine.DefaultCompactRatio,
 		"garbage ratio that triggers a merge, in (0, 1]")
 	fs.Var(&v.minBytes, "compact-min-bytes", "no automatic merge below this disk size")
+	fs.Var(&v.maxBytes, "compact-max-bytes",
+		"budget of a merge step's window; a window of one file may exceed it")
 	fs.DurationVar(&v.compactInterval, "compact-interval", engine.DefaultCompactInterval,
 		"how often the merge trigger is checked; 0 disables it")
 	fs.IntVar(&v.maxConns, "max-conns", server.DefaultMaxConns, "connection limit")
+	fs.DurationVar(&v.idleTimeout, "idle-timeout", server.DefaultIdleTimeout,
+		"close a connection that sends nothing for this long")
 	fs.BoolVar(&v.showVersion, "version", false, "print the version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -208,10 +213,14 @@ func (v flagValues) check(rest []string, syncIntervalSet bool) (config, error) {
 		return config{}, fmt.Errorf("-compact-ratio %v must be in (0, 1]", v.compactRatio)
 	case v.minBytes <= 0:
 		return config{}, errors.New("-compact-min-bytes must be positive")
+	case v.maxBytes <= 0:
+		return config{}, errors.New("-compact-max-bytes must be positive")
 	case v.compactInterval < 0:
 		return config{}, fmt.Errorf("-compact-interval %v must not be negative", v.compactInterval)
 	case v.maxConns < 1:
 		return config{}, fmt.Errorf("-max-conns %d must be at least 1", v.maxConns)
+	case v.idleTimeout <= 0:
+		return config{}, fmt.Errorf("-idle-timeout %v must be positive", v.idleTimeout)
 	case v.dir == "":
 		return config{}, errors.New("-dir must not be empty")
 	}
@@ -225,6 +234,7 @@ func (v flagValues) check(rest []string, syncIntervalSet bool) (config, error) {
 		Sync:            policy,
 		CompactRatio:    v.compactRatio,
 		CompactMinBytes: int64(v.minBytes),
+		CompactMaxBytes: int64(v.maxBytes),
 		CompactInterval: v.compactInterval,
 	}
 	if policy == engine.SyncInterval {
@@ -238,7 +248,7 @@ func (v flagValues) check(rest []string, syncIntervalSet bool) (config, error) {
 		addr:        v.addr,
 		dir:         v.dir,
 		engine:      opts,
-		server:      server.Options{Limits: lim, MaxConns: v.maxConns},
+		server:      server.Options{Limits: lim, MaxConns: v.maxConns, IdleTimeout: v.idleTimeout},
 		showVersion: v.showVersion,
 	}, nil
 }

@@ -54,7 +54,7 @@ redis-cli -p 6380 INFO              # keys, segments, disk_bytes, live_bytes, ga
 | `INFO` | `name:value` lines with the engine's counters |
 | `QUIT` | `OK`, then the connection closes |
 
-Errors are `-ERR <code> <detail>`, with the codes `no_space`, `read_only`, `invalid_argument`, `corrupt`, `busy`, `unknown_command`, `protocol` and `internal` (ARCHITECTURE §9).
+Errors are `-ERR <code> <detail>`, with the codes `no_space`, `read_only`, `io_error`, `invalid_argument`, `corrupt`, `busy`, `unknown_command`, `protocol` and `internal` (ARCHITECTURE §9). `corrupt` means stored bytes failed validation; `io_error` means a disk operation failed and nothing was checked.
 
 **Differences from Redis** (DD 2.1.1):
 
@@ -64,6 +64,8 @@ Errors are `-ERR <code> <detail>`, with the codes `no_space`, `read_only`, `inva
 4. `PUT` and `DELETE` are TinyCask's own names for `SET` and `DEL`.
 5. Every other Redis command, `CONFIG` included, gets `unknown_command`. `redis-benchmark` sends `CONFIG GET` first, prints a warning and carries on.
 6. `COMPACT` and the `INFO` format are TinyCask's own.
+
+DD 2.1.1 items 7–12 add the parser limits, syntax rules, wrong-arity replies, error texts and pipelining behaviour that differ from Redis.
 
 ## Flags
 
@@ -77,11 +79,13 @@ Errors are `-ERR <code> <detail>`, with the codes `no_space`, `read_only`, `inva
 | `-max-key-size` / `-max-value-size` | `1KiB` / `1MiB` | the largest key and value a `SET` accepts |
 | `-compact-ratio` | `0.5` | garbage ratio that triggers merge steps, and the share of its size a step must free |
 | `-compact-min-bytes` | `16MiB` | no automatic step below this disk size |
+| `-compact-max-bytes` | `256MiB` | budget of a merge step's window; a window of one file may exceed it |
 | `-compact-interval` | `10s` | how often the trigger is checked; `0` disables it (`COMPACT` still works) |
 | `-max-conns` | `1024` | connection limit |
+| `-idle-timeout` | `5m` | a connection that sends nothing for this long is closed |
 | `-version` | | print the version and exit |
 
-An invalid or contradictory value is a usage error, reported before the data directory is touched.
+An invalid or contradictory value is a usage error, reported before the data directory is touched (exit code 2; a failed `Open` exits with 1).
 
 ## Durability
 

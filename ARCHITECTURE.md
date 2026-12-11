@@ -98,6 +98,7 @@ Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.
 - Header 32 B (magic, `DataFileID`, `IntervalLo`, `IntervalHi`, `DataFileSize`, CRC); entry 29 B + key, carrying the record's `Type` (1 = PUT, 2 = tombstone with `ValSize = 0`); trailer 16 B. A golden test pins the bytes (`testdata/hint_v2.hex`, computed outside the Go code). Hint v1 is retired: its magic fails the header check, under its own rule name so the log says why.
 - `HintWriter` appends one entry per copied record (a PUT or a kept tombstone) and writes the header and trailer in `Finish(data FileName, dataSize int64)`. The compactor owns the file and its fsync, rename and `SyncDir` (§5.5).
 - `ReadHint(f vfs.File, data FileName, dataSize int64, fn func(HintEntry) error) error` streams entries in bounded chunks and applies every trust check, including that the header's ID and interval equal `data`'s and that the entries tile the data file exactly. Any failure returns an error wrapping `storage.ErrBadHint`; the caller falls back to a full scan.
+- **Segment hints** (DD 2.2.3, the fourth extension; built in group G11): the same v2 format for a sealed `seg_<id>.data`, with header ID and interval `id, id, id`. An engine-owned background writer builds each one from the segment's bytes after a roll, and at `Open` for every sealed segment without a hint. It owns the hint's fsync, rename and `SyncDir`. Recovery never uses the hint of the segment that is last in replay order (DD 2.4.6), because that segment is scanned for the torn-tail rule.
 
 ### 3.3 Data directory
 
@@ -108,6 +109,8 @@ Layout and trust rules: **DD 2.2.2** (format v2, magic `TCHINT02`) and **DD 2.4.
 | `compact_<lo>_<hi>_<id>.tmp` | Unfinished compaction. Deleted at startup. |
 | `compact_<lo>_<hi>_<id>.hint` | Hint file of the output with the same base name. |
 | `compact_<lo>_<hi>_<id>.hint.tmp` | Unfinished hint. Deleted at startup. |
+| `seg_<id>.hint` | Hint file of the sealed segment `seg_<id>.data` (DD 2.2.3; G11). Never written for the active segment. |
+| `seg_<id>.hint.tmp` | Unfinished segment hint. Deleted at startup. |
 | `LOCK` | Exclusive advisory lock held for the engine's lifetime. |
 
 `<id>`, `<lo>` and `<hi>` are `uint32`s rendered as 10 zero-padded decimal digits, and a compaction name must satisfy `lo ≤ hi < id`. Segments and outputs take IDs from one counter that only grows; gaps are normal. Name handling: DD 2.1 (Storage items 4, 5, 8). `storage.ParseFileName` has three outcomes: a TinyCask file, not a TinyCask file (ignored), malformed (`ErrBadFileName`: a bad number, `lo ≤ hi < id` broken, or the retired `compact_<id>.*` form). `storage.FileName` carries `Kind`, `ID`, `Lo` and `Hi`; `FileName.Interval()` is the one helper that gives a file's interval (`[ID, ID]` for a segment), and no other code derives it.
@@ -126,7 +129,7 @@ One word per concept, in code, comments, tests and both documents.
 | request | запит | one client message on the wire | disk records |
 | entry | запис KeyDir | a KeyDir value (`index.Entry`) or a hint-file entry | — |
 | read-only | read-only | the engine mode in which writes are refused | file handles (say "read-write handle" or "handle opened for reading") |
-| hint file | hint-файл | `compact_<lo>_<hi>_<id>.hint` | — |
+| hint file | hint-файл | `compact_<lo>_<hi>_<id>.hint` or `seg_<id>.hint` | — |
 | commit batch | пакет | the requests one commit-queue leader processes together | — |
 | torn tail | обірваний хвіст | an early stop classified as torn by DD 2.4.4 | any other damage |
 | interval | інтервал | the positions `[Lo, Hi]` a data file occupies in replay order (DD 2.1, Storage item 8); `[ID, ID]` for a segment | the file ID |
@@ -179,7 +182,7 @@ Each flow lists the steps in code order and cites the DD clause that sets the ru
 ### 5.2 Get — DD 2.3.2
 
 1. Reject an empty key. `KeyDir.Get(key)`; miss → `ErrKeyNotFound`. Test hook `afterLookup` runs here.
-2. `Store.ReadAt(FileID, RecordOffset, RecordSize)`: one `pread` of the whole record.
+2. `Store.ReadAt(FileID, RecordOffset, RecordSize)`: one `pread` of the whole record. A failed `pread` → `ErrIO` (DD 2.3.3.4).
 3. `storage.Decode` (structure + CRC) and compare the stored key → return a copy of the value. Any failure → `ErrCorrupt`.
 4. `storage.ErrFileNotFound` (a compaction dropped the file between steps 1 and 2) → go to step 1. After the third attempt → `ErrCorrupt`.
 
@@ -310,8 +313,8 @@ Appends are one unbuffered `Write` per record, so an acknowledged write always s
 
 ## 8. Error handling
 
-- Engine sentinels: `ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning` (DD 2.3.3.4). The one exception: a `Compact` stopped by the caller's context returns that context's error, wrapped; one stopped by `Close` returns `ErrClosed` (`engine/compact.go`, `compactError`).
-- Lower-layer sentinels: `vfs.ErrNoSpace`, `vfs.ErrLocked`, `storage.ErrCorrupt`, `storage.ErrInvalidRecord`, `storage.ErrBadFileName`, `storage.ErrBadHint`, `storage.ErrFileNotFound`, `storage.ErrStoreDamaged`, `storage.ErrNoActiveSegment`, `storage.ErrSegmentOrder`, `storage.ErrIDsExhausted`, `storage.ErrConcurrentWrite`, `storage.ErrStoreClosed`. Those without a row of their own below fall into the last row (`ErrCorrupt`).
+- Engine sentinels: `ErrKeyNotFound`, `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, `ErrNoSpace`, `ErrIO`, `ErrReadOnly`, `ErrClosed`, `ErrCorrupt`, `ErrLocked`, `ErrCompactionRunning` (DD 2.3.3.4). `ErrCorrupt` means bytes that failed validation or a directory that cannot be trusted; `ErrIO` means a failed system call whose data was never checked. The one exception: a `Compact` stopped by the caller's context returns that context's error, wrapped; one stopped by `Close` returns `ErrClosed` (`engine/compact.go`, `compactError`).
+- Lower-layer sentinels: `vfs.ErrNoSpace`, `vfs.ErrLocked`, `storage.ErrCorrupt`, `storage.ErrInvalidRecord`, `storage.ErrBadFileName`, `storage.ErrBadHint`, `storage.ErrFileNotFound`, `storage.ErrStoreDamaged`, `storage.ErrNoActiveSegment`, `storage.ErrSegmentOrder`, `storage.ErrIDsExhausted`, `storage.ErrConcurrentWrite`, `storage.ErrStoreClosed`. Those without a row of their own below fall into the last row (`ErrIO`).
 - **Translation at the boundary** (`engine/errors.go`) happens in two stages:
   1. If the store refuses writes after the call, the error is `ErrReadOnly` wrapping the cause, whatever the cause was (DD 2.3.3.3). This check is structural, so no table order can make "no space" win.
   2. Otherwise one table maps the cause:
@@ -322,9 +325,9 @@ Appends are one unbuffered `Write` per record, so an acknowledged write always s
      | `vfs.ErrNoSpace` | `ErrNoSpace` |
      | `vfs.ErrLocked` | `ErrLocked` |
      | `storage.ErrCorrupt`, `ErrBadFileName`, `ErrFileNotFound` (after Get's last retry) | `ErrCorrupt` |
-     | any other lower-layer error (for example a plain I/O error of a rolled-back write or a read) | `ErrCorrupt` |
+     | any other lower-layer error (for example a plain I/O error of a rolled-back write or a read, or a directory that cannot be created) | `ErrIO` |
 
-  An error that already is an engine error passes through unchanged. The last row is the catch-all of DD 2.3.3.4: no lower-layer error leaves the engine on its own. The original error stays in the chain (`fmt.Errorf("%w: %w", ...)`).
+  An error that already is an engine error passes through unchanged. The last row is the catch-all of DD 2.3.3.4: no lower-layer error leaves the engine on its own. Engine code that detects an untrustworthy directory itself (overlapping intervals, a name holding file ID 4294967295) wraps `ErrCorrupt` directly, so it never reaches the catch-all. Guards against states only a bug can produce (an invalid compactor job, an append to a sealed segment) carry no sentinel either, so they also end in this row; tests make them unreachable. The original error stays in the chain (`fmt.Errorf("%w: %w", ...)`).
 - Precedence inside an operation: DD 2.3.3.2.
 - Each exported engine method's doc comment lists the errors it can return. A table test (operation × injected lower-layer failure → expected engine error) enforces the list and catches the next untranslated error.
 - Wrap with `fmt.Errorf("context: %w", err)`; compare with `errors.Is`/`errors.As`, never by string.
@@ -352,6 +355,7 @@ Errors are `-ERR <code> <detail>`:
 | --- | --- |
 | `ErrNoSpace` | `no_space` |
 | `ErrReadOnly` | `read_only` |
+| `ErrIO` | `io_error` (fixed detail; the cause goes to the log, not the client) |
 | `ErrInvalidKey`, `ErrKeyTooLarge`, `ErrValueTooLarge`, wrong argument count | `invalid_argument` |
 | `ErrCorrupt` | `corrupt` |
 | `ErrCompactionRunning` | `busy` |
@@ -359,12 +363,12 @@ Errors are `-ERR <code> <detail>`:
 | anything else | `internal` (details go to the log, not the client) |
 
 - **Parsing:** a request is either a RESP2 array of bulk strings or one inline line split on runs of spaces and tabs (no quotes). Command names are case-insensitive.
-- **Parser limits:** inline line ≤ 64 KiB; ≤ 8 arguments, in an array or an inline line; an argument (a bulk string or an inline word) ≤ the larger of the key and value limits, so the parser never refuses what the write policy allows (the binary sets it from its flags; 1 MiB by default). Limits are checked before allocating. A framing violation gets `-ERR protocol ...` and only that connection is closed.
-- **Pipelining:** replies are buffered and flushed when the read buffer is empty.
+- **Parser limits:** inline line ≤ 64 KiB; ≤ 8 arguments, in an array or an inline line; an argument (a bulk string or an inline word) ≤ the larger of the key and value limits, so the parser never refuses what the write policy allows (the binary sets it from its flags; 1 MiB by default). Limits are checked before allocating. A framing violation gets `-ERR protocol ...` and only that connection is closed. The full list of limits and syntax rules that differ from Redis (bare `LF` rejected, `$004` and `$-0` accepted) is DD 2.1.1 items 7–9.
+- **Pipelining:** replies are buffered (16 KiB per connection) and flushed when the read buffer is empty; what a client may rely on is DD 2.1.
 
 **Server behaviour:**
 - At most `MaxConns` connections; extra ones are closed immediately.
-- Idle read deadline 5 min; write deadline 10 s.
+- Idle read deadline 5 min (`-idle-timeout`); write deadline 10 s (fixed, DD 2.1).
 - On SIGINT/SIGTERM: stop accepting, let in-flight commands finish (up to 5 s), then `engine.Close()`.
 
 ## 10. Engine API
@@ -440,14 +444,15 @@ One conformance suite (`vfstest`) runs against both implementations.
 | `-sync-interval` | `1s` | fsync period; valid only with `-sync interval` (DD 2.8.3) |
 | `-max-segment-size` | `64MiB` | roll threshold |
 | `-max-key-size` / `-max-value-size` | `1KiB` / `1MiB` | write policy for `PUT` (DD 2.8.2) |
-| `-compact-ratio` | `0.5` | garbage ratio that triggers steps, and the share of its size a step's window must free (DD 2.5.8) |
+| `-compact-ratio` | `0.5` | garbage ratio that triggers steps, and the share of its size a step's window must free (DD 2.5.8); in `(0, 1]` (DD 2.8.5) |
 | `-compact-min-bytes` | `16MiB` | no automatic step below this size |
-| *(none)* | `256MiB` | `CompactMaxBytes`, the budget of a step's window; a window of one file may exceed it (DD 2.5.8). An engine option only: the binary has no flag for it and always uses the default |
+| `-compact-max-bytes` | `256MiB` | `CompactMaxBytes`, the budget of a step's window; a window of one file may exceed it (DD 2.5.8) |
 | `-compact-interval` | `10s` | how often the trigger is evaluated (`0` disables) |
 | `-max-conns` | `1024` | connection limit |
+| `-idle-timeout` | `5m` | a connection that sends nothing for this long is closed |
 | `-version` | | print the version and exit |
 
-Invalid or contradictory values produce a usage error before the data directory is touched. Tests shrink the size options (for example 4 KiB segments) to exercise rolls and merges quickly.
+Every parameter of DD 2.8 has a flag (DD 2.8.1); `tinycask -h` prints them all with their defaults. Invalid or contradictory values produce a usage error before the data directory is touched; exit codes are DD 2.8.6. Tests shrink the size options (for example 4 KiB segments) to exercise rolls and merges quickly.
 
 ## 13. Testing architecture
 
@@ -492,20 +497,20 @@ The checker decodes with its own limit-free reader, independent of the productio
 
 ## 14. MVP boundaries
 
-**In scope:** everything in sections 3–13, including hint files, group commit and incremental compaction (DD v1.3).
+**In scope:** everything in sections 3–13, including hint files, group commit and incremental compaction (DD v1.3), and hint files for sealed segments (DD v1.4, DD 2.2.3; built in group G11).
 
 **Out of scope (do not build):**
 - TTL; key listing or scans;
 - multi-key commands, atomic batches (`MSET`) and transactions;
-- hint files for regular segments;
+- a hint file for the active segment;
 - replication; on-disk checksums beyond the record and hint CRCs; compression;
 - authentication or TLS; metrics endpoints;
 - Windows support;
 - a custom load generator (use `redis-benchmark`).
 
 **Known limitations accepted:**
-- Startup time is proportional to the data not covered by a trusted hint (every segment, plus any compaction output whose hint is missing or rejected).
-- With a trusted hint, damage inside a compaction output is found by `Get` (`ErrCorrupt`), not by `Open` (DD 2.4.6).
+- Startup time is proportional to the data not covered by a trusted hint: the segment that is last in replay order, plus any sealed file whose hint is missing or rejected (until G11 ships segment hints, that is every segment).
+- With a trusted hint, damage inside its data file (a compaction output, or from G11 a sealed segment) is found by `Get` (`ErrCorrupt`), not by `Open` (DD 2.4.6).
 - `sync=always` throughput is bounded by the device's fsync latency, divided across each commit batch.
 - A full merge temporarily needs free disk space equal to the live data, and transient RAM for the pending list (roughly 48 bytes plus key per live key); a step needs at most `CompactMaxBytes` (or one file's size) of each.
 - A step whose window has no clean predecessors keeps the tombstones of current deletions (DD 2.5.2). They take disk space until a window with clean predecessors, or a full merge, covers them.
@@ -529,7 +534,9 @@ The checker decodes with its own limit-free reader, independent of the productio
 | Sealing = fsync, then mark (one `Store` operation) | track a synced length per file | one rule with no exceptions; costs one fsync per file at `Open` |
 | Read-only state owned by the store only | engine flag copied from the store | two flags drift apart on paths outside the append |
 | One commit path with a leader-based queue for every policy | group commit only for `always` | the ordering rule, its hook and the precondition check exist in one place |
-| Hint files only for compaction outputs, trusted only if they tile the file | hints for every segment; trust on CRC alone | outputs are sealed (never appended to) and fsynced before rename; tiling catches stale and partial hints cheaply |
+| Hint files for sealed files only (compaction outputs, and segments from DD v1.4), trusted only if they tile the file | a hint for the active segment; trust on CRC alone | a sealed file is never appended to and is fsynced before its hint is written; tiling catches stale and partial hints cheaply |
+| Segment hints built from the segment's bytes by an owned background writer | build the hint from memory during appends; write it inside the roll | the hint then describes exactly what is on disk, and the commit path and roll stay as they are |
+| A failed system call is `ErrIO`, its own error (DD v1.4) | the catch-all `ErrCorrupt` | "corrupt data" told users their data was damaged when nothing had been read |
 | RESP2 subset + inline text | custom binary protocol | binary-safe, and `redis-cli`/`redis-benchmark` work unmodified |
 | `KeyDir` keeps the DD's four fields (`Entry`) | store record offset/size | both are derivable; no change to the approved model |
 | Retry on "file gone" in Get, then `ErrCorrupt` | hold a lock across lookup and read | keeps disk reads out of the index lock |

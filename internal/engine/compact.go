@@ -25,7 +25,7 @@ import (
 // Errors: ErrClosed (also when Close stopped the merge);
 // ErrCompactionRunning; ErrReadOnly if the store refuses writes or a failed
 // fsync during the merge left it so (DD 2.7.3); ErrNoSpace if the device
-// filled up (the merge was undone, the engine stays writable); ErrCorrupt
+// filled up (the merge was undone, the engine stays writable); ErrIO
 // wrapping any other failure, such as an I/O error (DD 2.3.3.4). A
 // canceled ctx returns ctx's error, wrapped: it is the caller's own
 // decision, not a failure of the engine.

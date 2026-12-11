@@ -215,16 +215,16 @@ func TestFault_Compact(t *testing.T) {
 		readOnly bool
 	}{
 		{"roll sync", simfs.OpSync, 1, ErrReadOnly, true},
-		{"create tmp", simfs.OpCreate, 2, ErrCorrupt, false},
-		{"write tmp", simfs.OpWrite, 3, ErrCorrupt, false},
+		{"create tmp", simfs.OpCreate, 2, ErrIO, false},
+		{"write tmp", simfs.OpWrite, 3, ErrIO, false},
 		{"sync active segment", simfs.OpSync, 2, ErrReadOnly, true},
 		{"sync tmp", simfs.OpSync, 3, ErrReadOnly, true},
-		{"close tmp", simfs.OpClose, 1, ErrCorrupt, false},
-		{"rename", simfs.OpRename, 1, ErrCorrupt, false},
+		{"close tmp", simfs.OpClose, 1, ErrIO, false},
+		{"rename", simfs.OpRename, 1, ErrIO, false},
 		{"syncdir after rename", simfs.OpSyncDir, 2, ErrReadOnly, true},
 		// sync 4 and syncdir 3 are the hint's: TestFault_CompactHint.
 		{"register sync", simfs.OpSync, 5, ErrReadOnly, true},
-		{"remove input", simfs.OpRemove, 1, ErrCorrupt, false},
+		{"remove input", simfs.OpRemove, 1, ErrIO, false},
 		{"syncdir after drop", simfs.OpSyncDir, 4, ErrReadOnly, true},
 	}
 	for _, c := range cases {

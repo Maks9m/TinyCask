@@ -70,7 +70,7 @@ func TestFault_HintRecoveryRead(t *testing.T) {
 
 // TestFault_HintRecoverySizeData (DD 2.4.6, ARCHITECTURE §8): a failed Open,
 // Size or Close of the compaction output while sizing it for the hint fails
-// Open with ErrCorrupt, leaves the directory unchanged, and the next Open
+// Open with ErrIO, leaves the directory unchanged, and the next Open
 // succeeds with the full state.
 func TestFault_HintRecoverySizeData(t *testing.T) {
 	cases := []struct {
@@ -95,7 +95,7 @@ func TestFault_HintRecoverySizeData(t *testing.T) {
 			assert.Nil(t, e)
 			assert.False(t, sim.Disarm(c.op), "the fault fired")
 			requireTranslatedIO(t, err, simfs.ErrInjected)
-			requireOnlyEngineError(t, err, ErrCorrupt)
+			requireOnlyEngineError(t, err, ErrIO)
 			assert.Equal(t, before, snapshot(t, sim, testDir), "the directory is unchanged")
 			requireLockFree(t, sim, testDir)
 

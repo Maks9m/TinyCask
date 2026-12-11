@@ -471,7 +471,7 @@ func TestRecover_FaultsFailOpenHarmlessly(t *testing.T) {
 // the bytes, so a read error while classifying is no verdict. The scan reads
 // each file once (files are far below the scan chunk); the next ReadAt is the
 // classifier's search past the torn tail in the newest segment. Open must
-// fail with the I/O error in the chain (as ErrCorrupt, the catch-all of
+// fail with the I/O error in the chain (as ErrIO, the catch-all of
 // DD 2.3.3.4), change nothing, and the next Open must still cut the tail
 // (DD 2.4.5): the failed read was no verdict on the bytes.
 func TestFault_RecoverClassifyReadFails(t *testing.T) {

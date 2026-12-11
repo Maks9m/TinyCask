@@ -435,7 +435,7 @@ These tickets were done against DD v1.1. Where their criteria differ from DD v1.
 - **Verification Command:** `make check && make bench && ./scripts/bench.sh && test -s BENCHMARKS.md && ./scripts/smoke.sh && git status --short`
 
 ## G10 — Design doc v1.4, bugs 4 and 5 (3 h)
-- [ ] Done
+- [x] Done
 - **Branch:** `fix/early-final-bugs`
 - **Goal:** Settle every document decision from the early-final review first (as after the midterm: docs before code), then fix the two open confirmed bugs. Bug 6 is already fixed (G8) and needs no work.
 - **Read first:** `EARLY_FINAL_FEEDBACK.md` §6 (cluster H and "Decisions to write down"), §15 (bugs 4 and 5), Appendix C (tests H4, H5, H5b); DD 1.2, 2.1, 2.1.1, 2.2.2, 2.3.3.4, 2.4.6, 2.8, 3.2, 4.4; ARCHITECTURE §3.2, §3.3, §8, §9, §12, §14.

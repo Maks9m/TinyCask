@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -39,12 +41,12 @@ func assertOnlyEngineError(tb testing.TB, err, want error) bool {
 
 // requireTranslatedIO checks how a lower-layer I/O failure leaves the engine
 // (DD 2.3.3.3-4): as ErrReadOnly if it left the store refusing writes,
-// otherwise as ErrCorrupt (the catch-all row of ARCHITECTURE §8), with the
-// cause kept in the chain either way.
+// otherwise as ErrIO (the catch-all row of ARCHITECTURE §8), never as
+// ErrCorrupt, with the cause kept in the chain either way.
 func requireTranslatedIO(tb testing.TB, err, cause error, msgAndArgs ...any) {
 	tb.Helper()
 	require.ErrorIs(tb, err, cause, msgAndArgs...)
-	want := ErrCorrupt
+	want := ErrIO
 	if errors.Is(err, ErrReadOnly) {
 		want = ErrReadOnly
 	}
@@ -125,6 +127,13 @@ func putCases() []translateCase {
 			e := openNearMaxID(t, fsys)
 			return e, e.Put([]byte("k"), []byte("v"))
 		}, ErrReadOnly, true},
+		// The catch-all row: another I/O error of a rolled-back write is
+		// ErrIO, not ErrCorrupt, since no stored byte was checked.
+		{"put: other I/O error, rolled back", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
+			e := openFor(t, fsys, testOptions(limits{}))
+			fsys.FailNthPartial(simfs.OpWrite, 1, simfs.ErrInjected, 3)
+			return e, e.Put([]byte("k"), []byte("v"))
+		}, ErrIO, false},
 	}
 }
 
@@ -165,6 +174,13 @@ func otherCases() []translateCase {
 			_, err := e.Get([]byte("k"))
 			return e, err
 		}, ErrCorrupt, false},
+		{"get: other I/O error", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
+			e := openFor(t, fsys, testOptions(limits{}))
+			require.NoError(t, e.Put([]byte("k"), []byte("v")))
+			fsys.FailNth(simfs.OpReadAt, 1, nil)
+			_, err := e.Get([]byte("k"))
+			return e, err
+		}, ErrIO, false},
 		{"get: store closed under it", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
 			e := openFor(t, fsys, testOptions(limits{}))
 			require.NoError(t, e.Put([]byte("k"), []byte("v")))
@@ -182,6 +198,19 @@ func otherCases() []translateCase {
 			_, err := Open(fsys, testDir, testOptions(limits{}))
 			return nil, err
 		}, ErrCorrupt, false},
+		// DD 2.1, Storage item 7: no ID is left for the new active segment.
+		// The cause wraps no lower-layer sentinel, so only an explicit
+		// ErrCorrupt keeps it out of the ErrIO catch-all.
+		{"open: a name holds file ID 4294967295", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
+			writeDataFile(t, fsys, testDir, storage.SegmentName(math.MaxUint32), true, putRec("k", "v"))
+			_, err := Open(fsys, testDir, testOptions(limits{}))
+			return nil, err
+		}, ErrCorrupt, false},
+		{"open: directory cannot be created", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
+			fsys.FailNth(simfs.OpMkdirAll, 1, fs.ErrPermission)
+			_, err := Open(fsys, testDir, testOptions(limits{}))
+			return nil, err
+		}, ErrIO, false},
 		{"open: register fsync fails", func(t *testing.T, fsys *simfs.SimFS) (*Engine, error) {
 			writeDataFile(t, fsys, testDir, storage.SegmentName(1), false, putRec("k", "v"))
 			fsys.FailNth(simfs.OpSync, 1, nil)
@@ -220,16 +249,16 @@ func TestTranslate_Table(t *testing.T) {
 	}
 }
 
-// TestTranslate_UnmatchedErrorIsCorrupt (DD 2.3.3.4): no lower-layer error
-// leaves the engine on its own. One no row names becomes ErrCorrupt, or
-// ErrReadOnly if the store refuses writes (stage 1); the cause stays in the
-// chain. An engine error is returned as it is.
-func TestTranslate_UnmatchedErrorIsCorrupt(t *testing.T) {
+// TestTranslate_UnmatchedErrorIsIO (DD 2.3.3.4): no lower-layer error
+// leaves the engine on its own. One no row names becomes ErrIO, never
+// ErrCorrupt, or ErrReadOnly if the store refuses writes (stage 1); the
+// cause stays in the chain. An engine error is returned as it is.
+func TestTranslate_UnmatchedErrorIsIO(t *testing.T) {
 	cause := errors.New("some I/O error")
 	assert.Nil(t, translateAt(nil, false))
 
 	got := translateAt(cause, true)
-	requireOnlyEngineError(t, got, ErrCorrupt)
+	requireOnlyEngineError(t, got, ErrIO)
 	require.ErrorIs(t, got, cause)
 
 	got = translateAt(cause, false)
@@ -239,6 +268,32 @@ func TestTranslate_UnmatchedErrorIsCorrupt(t *testing.T) {
 	for _, sentinel := range engineErrors() {
 		assert.Equal(t, sentinel, translate(sentinel), "%v", sentinel)
 	}
+}
+
+// TestOpen_UnusableDirectoryIsAnIOError (DD 2.3.3.4): a data directory that
+// cannot be created or used fails Open with ErrIO and the cause in the
+// chain, never ErrCorrupt: no stored byte was read, so nothing failed
+// validation. Once on SimFS (permission denied) and once on the real file
+// system (a regular file where the directory should be).
+func TestOpen_UnusableDirectoryIsAnIOError(t *testing.T) {
+	t.Run("SimFS permission denied", func(t *testing.T) {
+		fsys := simfs.New()
+		fsys.FailNth(simfs.OpMkdirAll, 1, fs.ErrPermission)
+		e, err := Open(fsys, testDir, testOptions(limits{}))
+		assert.Nil(t, e)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		requireOnlyEngineError(t, err, ErrIO)
+	})
+	t.Run("OSFS not a directory", func(t *testing.T) {
+		fsys := vfs.OSFS{}
+		path := filepath.Join(t.TempDir(), "file")
+		f, err := fsys.Create(path)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		e, err := Open(fsys, path, testOptions(limits{}))
+		assert.Nil(t, e)
+		requireOnlyEngineError(t, err, ErrIO)
+	})
 }
 
 // TestTranslate_Precedence (DD 2.3.3.2): ErrClosed → invalid argument →

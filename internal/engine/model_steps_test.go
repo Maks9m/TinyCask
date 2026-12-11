@@ -241,7 +241,8 @@ func (r *modelRun) compact(step, faulty bool) {
 	case readOnly:
 		requireOnlyEngineError(r.tb, err, ErrReadOnly)
 	default:
-		requireOnlyEngineError(r.tb, err, ErrCorrupt)
+		// An injected I/O failure: the catch-all of DD 2.3.3.4.
+		requireOnlyEngineError(r.tb, err, ErrIO)
 	}
 	r.m.readOnly = readOnly
 }

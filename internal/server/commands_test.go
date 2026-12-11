@@ -163,6 +163,8 @@ func TestDispatch_WrongArity(t *testing.T) {
 
 // One function maps engine errors to codes; read-only wins over any cause
 // it wraps (DD 2.3.3.3), and an unknown error is "internal" plus a log line.
+// An I/O error is "io_error", never "corrupt" (DD 2.3.3.4), and its cause
+// goes to the log only.
 func TestDispatch_EngineErrors(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -172,6 +174,9 @@ func TestDispatch_EngineErrors(t *testing.T) {
 		{engine.ErrNoSpace, "-ERR no_space no space left on device\r\n"},
 		{fmt.Errorf("%w: %w", engine.ErrReadOnly, engine.ErrNoSpace), "-ERR read_only the store refuses writes\r\n"},
 		{fmt.Errorf("%w: %w", engine.ErrReadOnly, engine.ErrCorrupt), "-ERR read_only the store refuses writes\r\n"},
+		{fmt.Errorf("%w: %w", engine.ErrReadOnly, engine.ErrIO), "-ERR read_only the store refuses writes\r\n"},
+		{fmt.Errorf("%w: write secret /data/seg: input/output error", engine.ErrIO),
+			"-ERR io_error a disk operation failed, see the server log\r\n"},
 		{engine.ErrInvalidKey, "-ERR invalid_argument empty key\r\n"},
 		{engine.ErrKeyTooLarge, "-ERR invalid_argument key too large\r\n"},
 		{engine.ErrValueTooLarge, "-ERR invalid_argument value too large\r\n"},
@@ -194,8 +199,9 @@ func TestDispatch_EngineErrors(t *testing.T) {
 				require.NoError(t, w.Flush())
 				assert.Equal(t, tt.reply, out.String(), req)
 			}
-			_, _, known := errorReply(tt.err)
+			code, _, known := errorReply(tt.err)
 			assert.Equal(t, !known, strings.Contains(logBuf.String(), "unexpected store error"))
+			assert.Equal(t, code == codeIO, strings.Contains(logBuf.String(), "store I/O error"))
 			assert.NotContains(t, tt.reply, "secret", "details must stay in the log")
 		})
 	}

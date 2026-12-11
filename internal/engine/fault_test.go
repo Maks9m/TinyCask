@@ -27,10 +27,10 @@ func TestFault_FailedAppendIsRolledBack(t *testing.T) {
 		partial int // bytes the failed write applies
 		wantErr error
 	}{
-		// Rolled back and still writable: ErrCorrupt is the catch-all for an
-		// I/O error no row names (DD 2.3.3.4).
-		{"write error", simfs.ErrInjected, 0, ErrCorrupt},
-		{"short write", simfs.ErrInjected, 10, ErrCorrupt},
+		// Rolled back and still writable: ErrIO is the catch-all for an I/O
+		// error no row names (DD 2.3.3.4).
+		{"write error", simfs.ErrInjected, 0, ErrIO},
+		{"short write", simfs.ErrInjected, 10, ErrIO},
 		{"no space after a partial write", vfs.ErrNoSpace, 5, ErrNoSpace},
 	}
 	for _, tc := range tests {
@@ -146,7 +146,8 @@ func TestFault_FailedRollSyncDirMakesReadOnly(t *testing.T) {
 }
 
 // TestFault_ReadErrorIsTranslated (DD 2.3.3.4): a read I/O error leaves Get
-// as ErrCorrupt with the cause in the chain, and changes nothing.
+// as ErrIO, not ErrCorrupt (no byte was checked), with the cause in the
+// chain, and changes nothing.
 func TestFault_ReadErrorIsTranslated(t *testing.T) {
 	e, fsys := openSim(t)
 	require.NoError(t, e.Put([]byte("k"), []byte("v")))
@@ -154,7 +155,7 @@ func TestFault_ReadErrorIsTranslated(t *testing.T) {
 	fsys.FailNth(simfs.OpReadAt, 1, nil)
 	_, err := e.Get([]byte("k"))
 	requireTranslatedIO(t, err, simfs.ErrInjected)
-	requireOnlyEngineError(t, err, ErrCorrupt)
+	requireOnlyEngineError(t, err, ErrIO)
 	assert.False(t, e.Stats().ReadOnly, "a failed read does not damage the store")
 	checkReadOnlyOwner(t, e)
 
@@ -168,8 +169,8 @@ func TestFault_OpenFailureReleasesLock(t *testing.T) {
 		nth     int
 		wantErr error
 	}{
-		{"list", simfs.OpList, 1, ErrCorrupt}, // catch-all, DD 2.3.3.4
-		{"create first segment", simfs.OpCreate, 1, ErrCorrupt},
+		{"list", simfs.OpList, 1, ErrIO}, // catch-all, DD 2.3.3.4
+		{"create first segment", simfs.OpCreate, 1, ErrIO},
 		// The parent syncs come first; this one is the active segment's.
 		{"sync directory", simfs.OpSyncDir, openParentSyncs + 1, ErrReadOnly},
 	}
